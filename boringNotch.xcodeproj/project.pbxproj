@@ -145,6 +145,7 @@
 		F38DE6482D8243E7008B5C6D /* BatteryActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F38DE6472D8243E2008B5C6D /* BatteryActivityManager.swift */; };
 		A10000022F00000100AA0001 /* AIUsageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000012F00000100AA0001 /* AIUsageModels.swift */; };
 		A10000042F00000100AA0001 /* AIUsageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000032F00000100AA0001 /* AIUsageManager.swift */; };
+		A100000D2F00000100AA0001 /* CLIProxyUsageService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000C2F00000100AA0001 /* CLIProxyUsageService.swift */; };
 		A10000062F00000100AA0001 /* AIProviderLogoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000052F00000100AA0001 /* AIProviderLogoView.swift */; };
 		A10000082F00000100AA0001 /* AIUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000072F00000100AA0001 /* AIUsageView.swift */; };
 		A100000B2F00000100AA0001 /* UpstreamUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */; };
@@ -316,6 +317,7 @@
 		F38DE6472D8243E2008B5C6D /* BatteryActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatteryActivityManager.swift; sourceTree = "<group>"; };
 		A10000012F00000100AA0001 /* AIUsageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageModels.swift; sourceTree = "<group>"; };
 		A10000032F00000100AA0001 /* AIUsageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageManager.swift; sourceTree = "<group>"; };
+		A100000C2F00000100AA0001 /* CLIProxyUsageService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CLIProxyUsageService.swift; sourceTree = "<group>"; };
 		A10000052F00000100AA0001 /* AIProviderLogoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIProviderLogoView.swift; sourceTree = "<group>"; };
 		A10000072F00000100AA0001 /* AIUsageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageView.swift; sourceTree = "<group>"; };
 		A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpstreamUpdateManager.swift; sourceTree = "<group>"; };
@@ -530,6 +532,7 @@
 				B1F0A0012E60000100000001 /* BrightnessManager.swift */,
 				59D8C23B2E589FAA00147B33 /* VolumeManager.swift */,
 				A10000032F00000100AA0001 /* AIUsageManager.swift */,
+				A100000C2F00000100AA0001 /* CLIProxyUsageService.swift */,
 				A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */,
 			);
 			path = managers;
@@ -1020,6 +1023,7 @@
 				F38DE6482D8243E7008B5C6D /* BatteryActivityManager.swift in Sources */,
 				A10000022F00000100AA0001 /* AIUsageModels.swift in Sources */,
 				A10000042F00000100AA0001 /* AIUsageManager.swift in Sources */,
+				A100000D2F00000100AA0001 /* CLIProxyUsageService.swift in Sources */,
 				A10000062F00000100AA0001 /* AIProviderLogoView.swift in Sources */,
 				A10000082F00000100AA0001 /* AIUsageView.swift in Sources */,
 				A100000B2F00000100AA0001 /* UpstreamUpdateManager.swift in Sources */,

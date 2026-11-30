@@ -10,17 +10,16 @@ import SwiftUI
 struct AIUsageView: View {
     @ObservedObject var manager = AIUsageManager.shared
     @Default(.aiUsageShowRemaining) var showRemaining
-    @State private var copiedInstallCommand = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 headerStrip(now: context.date)
 
                 if manager.isLoading && manager.providers.isEmpty {
                     loadingState
-                } else if manager.detectedCLIPath == nil {
-                    missingCLIState
+                } else if !manager.hasAnyConfiguredSource {
+                    unconfiguredState
                 } else if manager.providers.isEmpty {
                     emptyProvidersState
                 } else {
@@ -28,8 +27,8 @@ struct AIUsageView: View {
                 }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             if manager.providers.isEmpty && !manager.isLoading {
@@ -45,25 +44,25 @@ struct AIUsageView: View {
             HStack(spacing: 5) {
                 Circle()
                     .fill(statusDotColor)
-                    .frame(width: 5, height: 5)
+                    .frame(width: 6, height: 6)
                 Text("AI USAGE")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .tracking(1.1)
-                    .foregroundStyle(.white.opacity(0.75))
+                    .foregroundStyle(.white.opacity(0.82))
             }
 
             if let updated = manager.lastUpdated {
                 Text("· \(relativeTimestamp(updated, now: now))")
-                    .font(.system(size: 9.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.38))
+                    .font(.system(size: 10, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.42))
             }
 
             if let err = manager.errorMessage, !manager.providers.isEmpty {
                 HStack(spacing: 3) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 8.5, weight: .semibold))
-                    Text(err.count > 28 ? "STALE" : err)
-                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 9, weight: .semibold))
+                    Text(err.count > 32 ? "PARTIAL" : err)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                         .lineLimit(1)
                 }
                 .foregroundStyle(Color(red: 0.90, green: 0.75, blue: 0.48))
@@ -76,13 +75,13 @@ struct AIUsageView: View {
                 showRemaining.toggle()
             } label: {
                 Text(showRemaining ? "LEFT" : "USED")
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.65))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
                     .background(
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(Color.white.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.white.opacity(0.1))
                     )
             }
             .buttonStyle(.plain)
@@ -93,8 +92,8 @@ struct AIUsageView: View {
                     openCodexBarApp()
                 } label: {
                     Image(systemName: "arrow.up.forward.square")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.6))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
                 }
                 .buttonStyle(.plain)
                 .help("Open CodexBar")
@@ -112,8 +111,11 @@ struct AIUsageView: View {
     }
 
     private var statusDotColor: Color {
-        if manager.detectedCLIPath == nil || manager.errorMessage != nil {
+        if !manager.hasAnyConfiguredSource || (manager.errorMessage != nil && manager.providers.isEmpty) {
             return Color(red: 0.88, green: 0.42, blue: 0.46)
+        }
+        if manager.errorMessage != nil {
+            return Color(red: 0.90, green: 0.75, blue: 0.48)
         }
         if let maxUsed = manager.highlightedProvider?.criticalUsedPercent {
             return AIProviderUsage.barColor(for: maxUsed, accent: Color(red: 0.45, green: 0.85, blue: 0.62))
@@ -125,7 +127,7 @@ struct AIUsageView: View {
 
     private func providerList(now: Date) -> some View {
         ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 5) {
+            VStack(spacing: 6) {
                 ForEach(manager.providers) { provider in
                     OmarchyProviderUsageRow(provider: provider, showRemaining: showRemaining, now: now)
                 }
@@ -140,61 +142,56 @@ struct AIUsageView: View {
         HStack(spacing: 8) {
             ProgressView()
                 .controlSize(.small)
-            Text("FETCHING CODEXBAR USAGE...")
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.6))
+            Text("FETCHING AI USAGE...")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.65))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var missingCLIState: some View {
+    private var unconfiguredState: some View {
         HStack(spacing: 12) {
-            Image(systemName: "terminal")
+            Image(systemName: "key.horizontal.fill")
                 .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(Color(red: 0.48, green: 0.64, blue: 0.97))
-                .frame(width: 30, height: 30)
+                .foregroundStyle(Color(red: 0.50, green: 0.48, blue: 0.98))
+                .frame(width: 34, height: 34)
                 .background(
-                    RoundedRectangle(cornerRadius: 5)
+                    RoundedRectangle(cornerRadius: 6)
                         .fill(Color.white.opacity(0.06))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
+                            RoundedRectangle(cornerRadius: 6)
                                 .stroke(Color.white.opacity(0.1), lineWidth: 1)
                         )
                 )
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("CODEXBAR CLI NOT DETECTED")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.9))
-                Text("brew install --cask steipete/tap/codexbar")
+                Text("ADD YOUR CLIPROXY KEY IN SETTINGS")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.92))
+                Text("Settings → AI Usage → CLIProxy (or install CodexBar)")
                     .font(.system(size: 10, weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(.white.opacity(0.55))
             }
 
             Spacer()
 
             Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString("brew install --cask steipete/tap/codexbar", forType: .string)
-                copiedInstallCommand = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    copiedInstallCommand = false
-                }
+                SettingsWindowController.shared.showWindow()
             } label: {
-                Text(copiedInstallCommand ? "COPIED" : "COPY")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                Text("SETTINGS")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
                     .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(Color.white.opacity(0.12))
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color.white.opacity(0.14))
                     )
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(Color.white.opacity(0.04))
@@ -209,17 +206,17 @@ struct AIUsageView: View {
     private var emptyProvidersState: some View {
         HStack(spacing: 10) {
             Image(systemName: "chart.bar.xaxis")
-                .font(.system(size: 15))
-                .foregroundStyle(.white.opacity(0.5))
+                .font(.system(size: 16))
+                .foregroundStyle(.white.opacity(0.55))
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text(manager.errorMessage ?? "NO ACTIVE AI PROVIDERS")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.8))
-                    .lineLimit(1)
-                Text("Enable providers in CodexBar, then hit refresh.")
-                    .font(.system(size: 9.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.45))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(manager.errorMessage ?? "NO ACTIVE AI ACCOUNTS")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(2)
+                Text("Check CLIProxy URL/key in Settings or CodexBar providers.")
+                    .font(.system(size: 10, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.48))
             }
 
             Spacer()
@@ -227,17 +224,17 @@ struct AIUsageView: View {
             Button("RETRY") {
                 manager.refresh()
             }
-            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .font(.system(size: 10, weight: .bold, design: .monospaced))
             .buttonStyle(.plain)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 4)
+                RoundedRectangle(cornerRadius: 5)
                     .fill(Color.white.opacity(0.12))
             )
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(Color.white.opacity(0.04))
@@ -277,8 +274,8 @@ private struct SpinningRefreshIcon: View {
 
     var body: some View {
         Image(systemName: "arrow.clockwise")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(.white.opacity(isSpinning ? 0.95 : 0.6))
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.white.opacity(isSpinning ? 0.95 : 0.65))
             .rotationEffect(.degrees(angle))
             .onAppear {
                 if isSpinning { startSpinning() }
@@ -302,7 +299,7 @@ private struct SpinningRefreshIcon: View {
     }
 }
 
-// MARK: - Omarchy-Style Provider Row
+// MARK: - Omarchy-Style Provider Row (Spacious & Readable)
 
 private struct OmarchyProviderUsageRow: View {
     let provider: AIProviderUsage
@@ -311,34 +308,31 @@ private struct OmarchyProviderUsageRow: View {
 
     private var accent: Color { provider.kind.accentColor }
 
-    /// Main bar window: primary, falling back to secondary when primary is missing.
     private var mainWindow: AIUsageWindow? { provider.primary ?? provider.secondary }
-    /// Secondary bar only shown beneath a real primary bar.
     private var subWindow: AIUsageWindow? { provider.primary != nil ? provider.secondary : nil }
 
     private func display(_ w: AIUsageWindow) -> Double {
         showRemaining ? w.remainingPercent : w.clampedUsedPercent
     }
 
-    private var labelSubtitle: String? {
-        let tag = mainWindow?.windowTag
-        let plan = provider.planLabel?.uppercased()
-        switch (tag, plan) {
-        case let (t?, p?) where !p.isEmpty: return "\(t) · \(p)"
-        case let (t?, _): return t
-        case let (_, p?) where !p.isEmpty: return p
-        default: return nil
+    private var accountSubtitle: String? {
+        if let short = provider.shortAccountLabel, !short.isEmpty {
+            return short
         }
+        if let plan = provider.planLabel, !plan.isEmpty {
+            return plan.uppercased()
+        }
+        return nil
     }
 
     private var tooltip: String {
         var lines: [String] = [provider.kind.displayName]
-        if let plan = provider.planLabel, !plan.isEmpty { lines.append("Plan: \(plan)") }
         if let email = provider.accountEmail, !email.isEmpty { lines.append("Account: \(email)") }
-        func describe(_ label: String, _ w: AIUsageWindow?) {
+        if let plan = provider.planLabel, !plan.isEmpty { lines.append("Plan: \(plan)") }
+        func describe(_ fallbackLabel: String, _ w: AIUsageWindow?) {
             guard let w else { return }
-            var line = "\(label): \(Int(w.clampedUsedPercent.rounded()))% used"
-            if let tag = w.windowTag { line += " (\(tag))" }
+            let tag = w.windowTag ?? fallbackLabel
+            var line = "\(tag): \(Int(w.clampedUsedPercent.rounded()))% used"
             if let reset = w.formattedReset(relativeTo: now) { line += ", resets \(reset)" }
             lines.append(line)
         }
@@ -354,138 +348,125 @@ private struct OmarchyProviderUsageRow: View {
         HStack(spacing: 10) {
             // Provider logo badge
             ZStack {
-                RoundedRectangle(cornerRadius: 4)
-                    .fill(accent.opacity(0.14))
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(accent.opacity(0.16))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 4)
-                            .stroke(accent.opacity(0.32), lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 5)
+                            .stroke(accent.opacity(0.36), lineWidth: 1)
                     )
-                AIProviderLogoView(kind: provider.kind, size: 13)
+                AIProviderLogoView(kind: provider.kind, size: 15)
             }
-            .frame(width: 22, height: 22)
+            .frame(width: 28, height: 28)
 
-            // Provider label
-            VStack(alignment: .leading, spacing: 1) {
+            // Provider + account label
+            VStack(alignment: .leading, spacing: 2) {
                 Text(provider.kind.displayName)
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.92))
+                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.95))
                     .lineLimit(1)
 
-                if let subtitle = labelSubtitle {
+                if let subtitle = accountSubtitle {
                     Text(subtitle)
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.38))
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.55))
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
-            .frame(width: 74, alignment: .leading)
+            .frame(width: 116, alignment: .leading)
 
             if let main = mainWindow {
-                mainContent(main)
+                VStack(spacing: 5) {
+                    windowRow(main, fallbackTag: "5h", tint: accent)
+
+                    if let secondary = subWindow {
+                        windowRow(secondary, fallbackTag: "7d", tint: accent.opacity(0.82))
+                    }
+
+                    if let footer = footerSummary {
+                        Text(footer)
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .lineLimit(1)
+                    }
+                }
             } else if let costSummary = provider.cost?.formattedSummary {
                 Text(costSummary)
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.75))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.8))
                     .lineLimit(1)
                 Spacer()
             } else {
                 Text(provider.errorMessage ?? "UNAVAILABLE")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Color(red: 0.90, green: 0.75, blue: 0.48))
                     .lineLimit(1)
                 Spacer()
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
         .background(
-            RoundedRectangle(cornerRadius: 5)
-                .fill(Color.white.opacity(0.035))
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.white.opacity(0.04))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(Color.white.opacity(0.07), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
                 )
         )
         .help(tooltip)
     }
 
-    @ViewBuilder
-    private func mainContent(_ main: AIUsageWindow) -> some View {
-        let displayPercent = display(main)
-        let mainColor = AIProviderUsage.barColor(for: main.clampedUsedPercent, accent: accent)
-        let costSummary = provider.cost?.formattedSummary
-        let hasExtras = provider.tertiary != nil || costSummary != nil
-        let hasSub = subWindow != nil
+    private func windowRow(_ window: AIUsageWindow, fallbackTag: String, tint: Color) -> some View {
+        let displayPercent = display(window)
+        let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: tint)
+        let tag = window.windowTag ?? fallbackTag
 
-        VStack(spacing: 3) {
+        return HStack(spacing: 8) {
+            Text(tag)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.65))
+                .frame(width: 46, alignment: .leading)
+                .lineLimit(1)
+
             OmarchyBarMeter(
                 fraction: displayPercent / 100.0,
-                fillColor: mainColor,
-                height: (hasSub || hasExtras) ? 7 : 9,
-                segments: 12
+                fillColor: color,
+                height: 8.5,
+                segments: 14
             )
 
-            if let secondary = subWindow {
-                let secDisplay = display(secondary)
-                let secColor = AIProviderUsage.barColor(for: secondary.clampedUsedPercent, accent: accent.opacity(0.7))
-                HStack(spacing: 5) {
-                    OmarchyBarMeter(
-                        fraction: secDisplay / 100.0,
-                        fillColor: secColor,
-                        height: 3.5,
-                        segments: 12
-                    )
-                    .frame(minWidth: 80)
-                    microTag(secondary: secondary, secDisplay: secDisplay, costSummary: costSummary)
-                }
-            } else if hasExtras {
-                microTag(secondary: nil, secDisplay: 0, costSummary: costSummary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-
-        // Percentage + reset countdown
-        HStack(spacing: 6) {
             Text(String(format: "%3d%%", Int(displayPercent.rounded())))
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(mainColor)
-                .frame(width: 34, alignment: .trailing)
+                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                .foregroundStyle(color)
+                .frame(width: 38, alignment: .trailing)
 
-            if let reset = main.formattedReset(relativeTo: now) {
+            if let reset = window.formattedReset(relativeTo: now) {
                 Text(reset)
-                    .font(.system(size: 9.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.45))
-                    .frame(width: 48, alignment: .trailing)
+                    .font(.system(size: 10, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .frame(width: 52, alignment: .trailing)
                     .lineLimit(1)
             } else {
-                Spacer().frame(width: 48)
+                Text("—")
+                    .font(.system(size: 10, weight: .regular, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.25))
+                    .frame(width: 52, alignment: .trailing)
             }
         }
     }
 
-    private func microText(secondary: AIUsageWindow?, secDisplay: Double, costSummary: String?) -> String? {
+    private var footerSummary: String? {
         var parts: [String] = []
-        if let secondary, let tag = secondary.windowTag {
-            parts.append("\(tag) \(Int(secDisplay.rounded()))%")
-        }
         if let tertiary = provider.tertiary {
             let tag = tertiary.windowTag ?? "3rd"
             parts.append("\(tag) \(Int(display(tertiary).rounded()))%")
         }
-        if let costSummary { parts.append(costSummary) }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    @ViewBuilder
-    private func microTag(secondary: AIUsageWindow?, secDisplay: Double, costSummary: String?) -> some View {
-        if let text = microText(secondary: secondary, secDisplay: secDisplay, costSummary: costSummary) {
-            Text(text)
-                .font(.system(size: 8, weight: .medium, design: .monospaced))
-                .foregroundStyle(.white.opacity(0.4))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
+        if let costSummary = provider.cost?.formattedSummary {
+            parts.append(costSummary)
         }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -508,11 +489,11 @@ struct OmarchyBarMeter: View {
             let width = geo.size.width
             ZStack(alignment: .leading) {
                 Rectangle()
-                    .fill(Color.white.opacity(0.09))
+                    .fill(Color.white.opacity(0.1))
 
                 Rectangle()
                     .fill(fillColor)
-                    .frame(width: max(clamped > 0 ? 2 : 0, width * clamped))
+                    .frame(width: max(clamped > 0 ? 3 : 0, width * clamped))
                     .animation(.easeOut(duration: 0.3), value: clamped)
             }
             .mask {
@@ -531,57 +512,244 @@ struct OmarchyBarMeter: View {
     }
 }
 
-// MARK: - Closed Notch Compact Readout
+// MARK: - Closed Notch Readout (All-Accounts Bar or Readable Wings)
 
 struct AIUsageClosedNotchView: View {
     @EnvironmentObject var vm: BoringViewModel
     @ObservedObject var manager = AIUsageManager.shared
     @Default(.aiUsageShowRemaining) var showRemaining
+    @Default(.aiUsageClosedNotchStyle) var style
 
     var body: some View {
-        if let provider = manager.closedNotchProvider, let window = provider.criticalWindow {
-            let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
-            let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
-            let sideHeight = max(0, vm.effectiveClosedNotchHeight - 12)
+        switch style {
+        case .bar:
+            allAccountsBarView
+        case .wings:
+            wingsView
+        }
+    }
+
+    // MARK: - All-Accounts Bar (Under Notch)
+
+    @ViewBuilder
+    private var allAccountsBarView: some View {
+        let items = Array(manager.closedNotchProviders.prefix(4))
+        if !items.isEmpty {
+            let duplicateKinds = Set(
+                Dictionary(grouping: items, by: \.kind)
+                    .filter { $0.value.count > 1 }
+                    .keys
+            )
+
+            VStack(spacing: 0) {
+                // Physical camera notch area (fixed width so it never stretches to full window width)
+                Color.clear
+                    .frame(
+                        width: max(0, vm.closedNotchSize.width - cornerRadiusInsets.closed.bottom * 2),
+                        height: vm.effectiveClosedNotchHeight
+                    )
+
+                // Readable all-accounts strip directly below the camera notch
+                HStack(spacing: 10) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, provider in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(Color.white.opacity(0.16))
+                                .frame(width: 1, height: 18)
+                        }
+                        closedAccountPill(
+                            provider: provider,
+                            showAccountTag: duplicateKinds.contains(provider.kind)
+                        )
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.top, 2)
+                .padding(.bottom, 7)
+            }
+        }
+    }
+
+    private func closedAccountPill(provider: AIProviderUsage, showAccountTag: Bool) -> some View {
+        let primary = provider.primary ?? provider.secondary
+        let secondary = provider.primary != nil ? provider.secondary : nil
+        let critWindow = provider.criticalWindow
+        let critUsed = critWindow?.clampedUsedPercent ?? 0
+        let critDisplay = critWindow.map { showRemaining ? $0.remainingPercent : $0.clampedUsedPercent } ?? 0
+        let accent = provider.kind.accentColor
+        let barColor = AIProviderUsage.barColor(for: critUsed, accent: accent)
+
+        return HStack(spacing: 5) {
+            AIProviderLogoView(kind: provider.kind, size: 13.5)
+
+            if showAccountTag, let tag = provider.compactAccountTag {
+                Text(tag)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.62))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+
+            if let primary {
+                let pDisplay = showRemaining ? primary.remainingPercent : primary.clampedUsedPercent
+                let pColor = AIProviderUsage.barColor(for: primary.clampedUsedPercent, accent: accent)
+                let showBothWindows = shouldShowBothInClosedBar(provider: provider, primary: primary, secondary: secondary)
+
+                if showBothWindows, let secondary {
+                    let sDisplay = showRemaining ? secondary.remainingPercent : secondary.clampedUsedPercent
+                    let sColor = AIProviderUsage.barColor(for: secondary.clampedUsedPercent, accent: accent.opacity(0.85))
+                    let pShort = shortWindowLabel(primary, fallback: "5h")
+                    let sShort = shortWindowLabel(secondary, fallback: "7d")
+
+                    HStack(spacing: 3) {
+                        Text(pShort)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.5))
+                        Text("\(Int(pDisplay.rounded()))%")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(pColor)
+                        Text("·")
+                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.32))
+                        Text(sShort)
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.5))
+                        Text("\(Int(sDisplay.rounded()))%")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(sColor)
+                    }
+                    .fixedSize()
+                } else {
+                    let shown = critWindow ?? primary
+                    let shownDisplay = showRemaining ? shown.remainingPercent : shown.clampedUsedPercent
+                    let shownColor = AIProviderUsage.barColor(for: shown.clampedUsedPercent, accent: accent)
+                    let shownTag = shortWindowLabel(shown, fallback: "5h")
+                    HStack(spacing: 3) {
+                        if !showAccountTag {
+                            Text(shownTag)
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                        Text("\(Int(shownDisplay.rounded()))%")
+                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(shownColor)
+                    }
+                    .fixedSize()
+                }
+            }
+        }
+        .padding(.bottom, 6)
+        .overlay(alignment: .bottom) {
+            OmarchyBarMeter(
+                fraction: critDisplay / 100.0,
+                fillColor: barColor,
+                height: 3,
+                segments: 6,
+                segmentSpacing: 1.5,
+                cornerRadius: 1
+            )
+        }
+    }
+
+    private func shouldShowBothInClosedBar(
+        provider: AIProviderUsage,
+        primary: AIUsageWindow,
+        secondary: AIUsageWindow?
+    ) -> Bool {
+        guard let secondary else { return false }
+        // Always show both 5h and 7d when the windows represent different durations (e.g. Claude 5h + 7d)
+        if primary.windowMinutes != secondary.windowMinutes {
+            return true
+        }
+        // For same-duration pools (e.g. Antigravity Gemini + Claude), show both if the secondary pool is actively used
+        return secondary.clampedUsedPercent > 0
+    }
+
+    private func shortWindowLabel(_ window: AIUsageWindow, fallback: String) -> String {
+        guard let tag = window.windowTag else { return fallback }
+        if tag.hasSuffix(" GEM") { return "G" }
+        if tag.hasSuffix(" CLD") { return "C" }
+        return tag
+    }
+
+    // MARK: - Readable Wings (Single Account Beside Notch)
+
+    @ViewBuilder
+    private var wingsView: some View {
+        if let provider = manager.closedNotchProvider, let primary = provider.primary ?? provider.secondary {
+            let secondary = provider.primary != nil ? provider.secondary : nil
+            let pDisplay = showRemaining ? primary.remainingPercent : primary.clampedUsedPercent
+            let pColor = AIProviderUsage.barColor(for: primary.clampedUsedPercent, accent: provider.kind.accentColor)
+            let sideHeight = max(20, vm.effectiveClosedNotchHeight - 8)
 
             HStack(spacing: 0) {
-                // Left wing: logo + mini bar
-                HStack(spacing: 4) {
-                    AIProviderLogoView(kind: provider.kind, size: min(13, max(10, sideHeight - 5)))
+                // Left wing: larger logo + readable bar(s)
+                HStack(spacing: 6) {
+                    AIProviderLogoView(kind: provider.kind, size: min(16, max(12, sideHeight - 6)))
 
-                    OmarchyBarMeter(
-                        fraction: displayPercent / 100.0,
-                        fillColor: color,
-                        height: 5,
-                        segments: 5
-                    )
-                    .frame(width: 26)
+                    if let secondary {
+                        let sDisplay = showRemaining ? secondary.remainingPercent : secondary.clampedUsedPercent
+                        let sColor = AIProviderUsage.barColor(for: secondary.clampedUsedPercent, accent: provider.kind.accentColor.opacity(0.8))
+                        VStack(spacing: 3.5) {
+                            OmarchyBarMeter(fraction: pDisplay / 100.0, fillColor: pColor, height: 5.5, segments: 8)
+                            OmarchyBarMeter(fraction: sDisplay / 100.0, fillColor: sColor, height: 5.5, segments: 8)
+                        }
+                        .frame(width: 48)
+                    } else {
+                        OmarchyBarMeter(fraction: pDisplay / 100.0, fillColor: pColor, height: 8, segments: 8)
+                            .frame(width: 48)
+                    }
                 }
                 .padding(.leading, 4)
-                .frame(width: 52, height: sideHeight, alignment: .leading)
+                .frame(width: 78, height: sideHeight, alignment: .leading)
 
                 // Notch camera cutout spacer
                 Rectangle()
                     .fill(.black)
                     .frame(width: vm.closedNotchSize.width - cornerRadiusInsets.closed.top)
 
-                // Right wing: window tag + percentage
-                HStack(spacing: 3) {
-                    if let tag = window.windowTag {
-                        Text(tag)
-                            .font(.system(size: 8, weight: .medium, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.45))
-                            .lineLimit(1)
-                            .fixedSize()
+                // Right wing: readable 5h + 7d numbers
+                Group {
+                    if let secondary {
+                        let sDisplay = showRemaining ? secondary.remainingPercent : secondary.clampedUsedPercent
+                        let sColor = AIProviderUsage.barColor(for: secondary.clampedUsedPercent, accent: provider.kind.accentColor.opacity(0.8))
+                        VStack(alignment: .trailing, spacing: 1) {
+                            HStack(spacing: 3) {
+                                Text(shortWindowLabel(primary, fallback: "5h"))
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.55))
+                                Text("\(Int(pDisplay.rounded()))%")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(pColor)
+                                    .frame(width: 30, alignment: .trailing)
+                            }
+                            HStack(spacing: 3) {
+                                Text(shortWindowLabel(secondary, fallback: "7d"))
+                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.55))
+                                Text("\(Int(sDisplay.rounded()))%")
+                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(sColor)
+                                    .frame(width: 30, alignment: .trailing)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 4) {
+                            if let tag = primary.windowTag {
+                                Text(tag)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.55))
+                                    .fixedSize()
+                            }
+                            Text("\(Int(pDisplay.rounded()))%")
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(pColor)
+                                .fixedSize()
+                        }
                     }
-
-                    Text("\(Int(displayPercent.rounded()))%")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(color)
-                        .fixedSize()
                 }
                 .padding(.trailing, 4)
-                .frame(width: 52, height: sideHeight, alignment: .trailing)
+                .frame(width: 78, height: sideHeight, alignment: .trailing)
             }
             .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
         }

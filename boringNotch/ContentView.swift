@@ -59,6 +59,25 @@ struct ContentView: View {
         )
     }
 
+    private var isShowingClosedAIUsage: Bool {
+        !coordinator.expandingView.show
+            && vm.notchState == .closed
+            && (!musicManager.isPlaying && musicManager.isPlayerIdle)
+            && Defaults[.enableAIUsage]
+            && Defaults[.showAIUsageOnClosedNotch]
+            && aiUsageManager.closedNotchProvider != nil
+            && !vm.hideOnClosed
+    }
+
+    private var currentOpenNotchHeight: CGFloat {
+        guard coordinator.currentView == .aiUsage else {
+            return vm.notchSize.height
+        }
+        let count = max(1, aiUsageManager.providers.count)
+        let desired = 86 + CGFloat(count) * 62
+        return min(maxOpenNotchHeight, max(vm.notchSize.height, desired))
+    }
+
     private var computedChinWidth: CGFloat {
         var chinWidth: CGFloat = vm.closedNotchSize.width
 
@@ -71,12 +90,10 @@ struct ContentView: View {
             && coordinator.musicLiveActivityEnabled && !vm.hideOnClosed
         {
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
-        } else if !coordinator.expandingView.show && vm.notchState == .closed
-            && (!musicManager.isPlaying && musicManager.isPlayerIdle)
-            && Defaults[.enableAIUsage] && Defaults[.showAIUsageOnClosedNotch]
-            && aiUsageManager.closedNotchProvider != nil && !vm.hideOnClosed
-        {
-            chinWidth += 104
+        } else if isShowingClosedAIUsage {
+            if Defaults[.aiUsageClosedNotchStyle] == .wings {
+                chinWidth += 156
+            }
         } else if !coordinator.expandingView.show && vm.notchState == .closed
             && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace]
             && !vm.hideOnClosed
@@ -125,13 +142,14 @@ struct ContentView: View {
                     )
                 
                 mainLayout
-                    .frame(height: vm.notchState == .open ? vm.notchSize.height : nil)
+                    .frame(height: vm.notchState == .open ? currentOpenNotchHeight : nil)
                     .conditionalModifier(true) { view in
                         let openAnimation = Animation.spring(response: 0.42, dampingFraction: 0.8, blendDuration: 0)
                         let closeAnimation = Animation.spring(response: 0.45, dampingFraction: 1.0, blendDuration: 0)
                         
                         return view
                             .animation(vm.notchState == .open ? openAnimation : closeAnimation, value: vm.notchState)
+                            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: currentOpenNotchHeight)
                             .animation(.smooth, value: gestureProgress)
                     }
                     .contentShape(Rectangle())
@@ -139,6 +157,9 @@ struct ContentView: View {
                         handleHover(hovering)
                     }
                     .onTapGesture {
+                        if isShowingClosedAIUsage {
+                            coordinator.currentView = .aiUsage
+                        }
                         doOpen()
                     }
                     .conditionalModifier(Defaults[.enableGestures]) { view in
@@ -297,7 +318,7 @@ struct ContentView: View {
                       } else if (!coordinator.expandingView.show || coordinator.expandingView.type == .music) && vm.notchState == .closed && (musicManager.isPlaying || !musicManager.isPlayerIdle) && coordinator.musicLiveActivityEnabled && !vm.hideOnClosed {
                           MusicLiveActivity()
                               .frame(alignment: .center)
-                      } else if !coordinator.expandingView.show && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.enableAIUsage] && Defaults[.showAIUsageOnClosedNotch] && aiUsageManager.closedNotchProvider != nil && !vm.hideOnClosed {
+                      } else if isShowingClosedAIUsage {
                           AIUsageClosedNotchView()
                               .frame(alignment: .center)
                       } else if !coordinator.expandingView.show && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace] && !vm.hideOnClosed  {

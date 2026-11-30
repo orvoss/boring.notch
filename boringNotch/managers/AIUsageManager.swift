@@ -17,6 +17,8 @@ final class AIUsageManager: ObservableObject {
     @Published var lastUpdated: Date?
     @Published var detectedCLIPath: String?
     @Published var errorMessage: String?
+    @Published var cliProxyStatus: String?
+    @Published var cliProxyError: String?
 
     private var refreshTimerTask: Task<Void, Never>?
     private var fetchTask: Task<Void, Never>?
@@ -24,13 +26,27 @@ final class AIUsageManager: ObservableObject {
 
     @Published var isCodexBarAppInstalled: Bool = false
 
+    var isCLIProxyConfigured: Bool {
+        Defaults[.enableCLIProxy]
+            && !Defaults[.cliProxyBaseURL].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !Defaults[.cliProxyManagementKey].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var hasAnyConfiguredSource: Bool {
+        isCLIProxyConfigured || detectedCLIPath != nil
+    }
+
+    var validProviders: [AIProviderUsage] {
+        providers.filter { $0.criticalWindow != nil && $0.errorMessage == nil }
+    }
+
     var highlightedProvider: AIProviderUsage? {
         let pinned = Defaults[.aiUsagePinnedProvider]
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        let valid = providers.filter { $0.criticalWindow != nil && $0.errorMessage == nil }
+        let valid = validProviders
         if !pinned.isEmpty,
-           let match = valid.first(where: { $0.id == pinned || $0.kind.canonicalID == pinned }) {
+           let match = valid.first(where: { $0.id.lowercased() == pinned || $0.kind.canonicalID == pinned }) {
             return match
         }
         return valid.max(by: { $0.criticalUsedPercent < $1.criticalUsedPercent })
@@ -40,6 +56,11 @@ final class AIUsageManager: ObservableObject {
         guard let provider = highlightedProvider else { return nil }
         let minPercent = Defaults[.aiUsageClosedNotchMinPercent]
         return provider.criticalUsedPercent >= minPercent ? provider : nil
+    }
+
+    var closedNotchProviders: [AIProviderUsage] {
+        guard closedNotchProvider != nil else { return [] }
+        return validProviders
     }
 
     private static func detectCodexBarAppInstalled() -> Bool {
@@ -104,6 +125,44 @@ final class AIUsageManager: ObservableObject {
             }
             .store(in: &defaultsCancellables)
 
+        Defaults.publisher(.aiUsageClosedNotchStyle)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.objectWillChange.send() }
+            }
+            .store(in: &defaultsCancellables)
+
+        Defaults.publisher(.enableCLIProxy)
+            .dropFirst()
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, Defaults[.enableAIUsage] else { return }
+                    self.refresh()
+                }
+            }
+            .store(in: &defaultsCancellables)
+
+        Defaults.publisher(.cliProxyBaseURL)
+            .dropFirst()
+            .debounce(for: .milliseconds(600), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, Defaults[.enableAIUsage] else { return }
+                    self.refresh()
+                }
+            }
+            .store(in: &defaultsCancellables)
+
+        Defaults.publisher(.cliProxyManagementKey)
+            .dropFirst()
+            .debounce(for: .milliseconds(600), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, Defaults[.enableAIUsage] else { return }
+                    self.refresh()
+                }
+            }
+            .store(in: &defaultsCancellables)
+
         NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didWakeNotification)
             .sink { [weak self] _ in
@@ -141,15 +200,24 @@ final class AIUsageManager: ObservableObject {
     }
 
     func refresh() {
-        guard !isLoading else { return }
-
         let resolvedPath = Self.resolveCLIPath(customPath: Defaults[.aiUsageCustomCLIPath])
         detectedCLIPath = resolvedPath
         isCodexBarAppInstalled = Self.detectCodexBarAppInstalled()
 
-        guard let executablePath = resolvedPath else {
+        let cliProxyEnabled = Defaults[.enableCLIProxy]
+        let cliProxyURL = Defaults[.cliProxyBaseURL].trimmingCharacters(in: .whitespacesAndNewlines)
+        let cliProxyKey = Defaults[.cliProxyManagementKey].trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldFetchCLIProxy = cliProxyEnabled && !cliProxyURL.isEmpty && !cliProxyKey.isEmpty
+
+        if !shouldFetchCLIProxy {
+            cliProxyStatus = cliProxyEnabled ? "Not configured" : "Disabled"
+            cliProxyError = nil
+        }
+
+        guard shouldFetchCLIProxy || resolvedPath != nil else {
             providers = []
-            errorMessage = "codexbar CLI not found"
+            errorMessage = "Configure CLIProxy or install codexbar"
+            isLoading = false
             return
         }
 
@@ -158,18 +226,115 @@ final class AIUsageManager: ObservableObject {
 
         fetchTask?.cancel()
         fetchTask = Task { [weak self] in
-            let result = await Self.runCodexBarCLI(at: executablePath)
+            async let cliProxyResult = Self.fetchCLIProxyIfNeeded(
+                enabled: shouldFetchCLIProxy,
+                baseURL: cliProxyURL,
+                key: cliProxyKey
+            )
+            async let codexBarResult = Self.fetchCodexBarIfNeeded(at: resolvedPath)
+
+            let (proxyRes, codexRes) = await (cliProxyResult, codexBarResult)
             guard let self, !Task.isCancelled else { return }
 
             self.isLoading = false
-            switch result {
-            case .success(let items):
-                self.providers = items
-                self.lastUpdated = Date()
-                self.errorMessage = nil
-            case .failure(let error):
-                self.errorMessage = error.localizedDescription
+
+            var proxyItems: [AIProviderUsage] = []
+            var codexItems: [AIProviderUsage] = []
+            var errors: [String] = []
+            var anySuccess = false
+
+            if let proxyRes {
+                switch proxyRes {
+                case .success(let items):
+                    proxyItems = items
+                    anySuccess = true
+                    self.cliProxyError = nil
+                    self.cliProxyStatus = items.isEmpty
+                        ? "Connected · 0 active accounts"
+                        : "Connected · \(items.count) account\(items.count == 1 ? "" : "s")"
+                case .failure(let error):
+                    let msg = error.localizedDescription
+                    self.cliProxyError = msg
+                    self.cliProxyStatus = msg
+                    errors.append("CLIProxy: \(msg)")
+                }
             }
+
+            if let codexRes {
+                switch codexRes {
+                case .success(let items):
+                    codexItems = items
+                    anySuccess = true
+                case .failure(let error):
+                    errors.append(error.localizedDescription)
+                }
+            }
+
+            let merged = Self.mergeProviders(cliProxy: proxyItems, codexBar: codexItems)
+            if anySuccess {
+                self.providers = merged
+                self.lastUpdated = Date()
+                self.errorMessage = errors.isEmpty ? nil : errors.joined(separator: " · ")
+            } else {
+                self.errorMessage = errors.joined(separator: " · ")
+            }
+        }
+    }
+
+    private nonisolated static func fetchCLIProxyIfNeeded(
+        enabled: Bool,
+        baseURL: String,
+        key: String
+    ) async -> Result<[AIProviderUsage], CLIProxyError>? {
+        guard enabled else { return nil }
+        return await CLIProxyUsageService.fetchUsage(baseURL: baseURL, managementKey: key)
+    }
+
+    private nonisolated static func fetchCodexBarIfNeeded(
+        at path: String?
+    ) async -> Result<[AIProviderUsage], FetchError>? {
+        guard let path else { return nil }
+        return await runCodexBarCLI(at: path)
+    }
+
+    private nonisolated static func mergeProviders(
+        cliProxy: [AIProviderUsage],
+        codexBar: [AIProviderUsage]
+    ) -> [AIProviderUsage] {
+        guard !cliProxy.isEmpty else { return codexBar }
+        guard !codexBar.isEmpty else { return cliProxy }
+
+        let proxyKinds = Set(cliProxy.map(\.kind))
+        let proxyEmailsByKind: [AIProviderKind: Set<String>] = cliProxy.reduce(into: [:]) { acc, item in
+            if let email = item.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !email.isEmpty {
+                acc[item.kind, default: []].insert(email)
+            }
+        }
+
+        let filteredCodex = codexBar.filter { item in
+            guard proxyKinds.contains(item.kind) else { return true }
+            let email = item.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if email.isEmpty {
+                // CLIProxy already covers this provider; skip duplicate nameless CodexBar entry
+                return false
+            }
+            if let proxyEmails = proxyEmailsByKind[item.kind], proxyEmails.contains(email) {
+                return false
+            }
+            return true
+        }
+
+        return (cliProxy + filteredCodex).sorted { lhs, rhs in
+            if lhs.kind.sortOrder != rhs.kind.sortOrder {
+                return lhs.kind.sortOrder < rhs.kind.sortOrder
+            }
+            let lKey = (lhs.accountEmail ?? lhs.id).lowercased()
+            let rKey = (rhs.accountEmail ?? rhs.id).lowercased()
+            if lKey != rKey {
+                return lKey < rKey
+            }
+            return lhs.id < rhs.id
         }
     }
 
@@ -346,7 +511,8 @@ final class AIUsageManager: ObservableObject {
                                 cost: payload.usage?.providerCost?.toDomain(),
                                 planLabel: identity?.loginMethod,
                                 accountEmail: identity?.accountEmail,
-                                errorMessage: payload.error?.message
+                                errorMessage: payload.error?.message,
+                                source: "codexbar"
                             )
                         }
                         .filter { $0.primary != nil || $0.secondary != nil || $0.tertiary != nil || $0.cost != nil || $0.errorMessage != nil }

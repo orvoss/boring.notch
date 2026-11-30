@@ -201,11 +201,17 @@ extension Defaults.Keys {
     // MARK: AI Usage
     static let enableAIUsage = Key<Bool>("enableAIUsage", default: true)
     static let showAIUsageOnClosedNotch = Key<Bool>("showAIUsageOnClosedNotch", default: true)
+    static let aiUsageClosedNotchStyle = Key<AIUsageClosedNotchStyle>("aiUsageClosedNotchStyle", default: .bar)
     static let aiUsageShowRemaining = Key<Bool>("aiUsageShowRemaining", default: false)
     static let aiUsageRefreshInterval = Key<TimeInterval>("aiUsageRefreshInterval", default: 120)
     static let aiUsageCustomCLIPath = Key<String>("aiUsageCustomCLIPath", default: "")
     static let aiUsagePinnedProvider = Key<String>("aiUsagePinnedProvider", default: "")
     static let aiUsageClosedNotchMinPercent = Key<Double>("aiUsageClosedNotchMinPercent", default: 0)
+
+    // MARK: CLIProxy
+    static let enableCLIProxy = Key<Bool>("enableCLIProxy", default: true)
+    static let cliProxyBaseURL = Key<String>("cliProxyBaseURL", default: "https://cliproxy.tail20ea33.ts.net")
+    static let cliProxyManagementKey = Key<String>("cliProxyManagementKey", default: "")
 
     // MARK: Upstream Updates
     static let enableUpstreamUpdateCheck = Key<Bool>("enableUpstreamUpdateCheck", default: true)

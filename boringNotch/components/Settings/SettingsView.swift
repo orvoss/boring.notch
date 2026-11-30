@@ -1885,35 +1885,91 @@ struct AIUsageSettings: View {
     @ObservedObject var manager = AIUsageManager.shared
     @Default(.enableAIUsage) var enableAIUsage
     @Default(.showAIUsageOnClosedNotch) var showAIUsageOnClosedNotch
+    @Default(.aiUsageClosedNotchStyle) var aiUsageClosedNotchStyle
     @Default(.aiUsageShowRemaining) var aiUsageShowRemaining
     @Default(.aiUsageRefreshInterval) var aiUsageRefreshInterval
     @Default(.aiUsageCustomCLIPath) var aiUsageCustomCLIPath
     @Default(.aiUsagePinnedProvider) var aiUsagePinnedProvider
     @Default(.aiUsageClosedNotchMinPercent) var aiUsageClosedNotchMinPercent
+    @Default(.enableCLIProxy) var enableCLIProxy
+    @Default(.cliProxyBaseURL) var cliProxyBaseURL
+    @Default(.cliProxyManagementKey) var cliProxyManagementKey
 
     var body: some View {
         Form {
+            Section {
+                Defaults.Toggle(key: .enableCLIProxy) {
+                    Text("Enable CLIProxy")
+                }
+                .disabled(!enableAIUsage)
+
+                TextField("Base URL", text: $cliProxyBaseURL, prompt: Text("https://cliproxy.tail20ea33.ts.net"))
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!enableAIUsage || !enableCLIProxy)
+
+                SecureField("Management Key", text: $cliProxyManagementKey, prompt: Text("Paste CLIProxy management key"))
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!enableAIUsage || !enableCLIProxy)
+
+                HStack {
+                    Text("Status")
+                    Spacer()
+                    Text(manager.cliProxyStatus ?? (manager.isCLIProxyConfigured ? "Ready" : "Not configured"))
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(manager.cliProxyError != nil ? .red : (manager.isCLIProxyConfigured ? .green : .secondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                HStack {
+                    Button("Test & Refresh") {
+                        manager.refresh()
+                    }
+                    .disabled(manager.isLoading || !enableAIUsage)
+
+                    if let updated = manager.lastUpdated {
+                        Spacer()
+                        Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("CLIProxy (Antigravity & Claude)")
+            } footer: {
+                Text("Fetches live 5h & weekly quotas for active Claude and Antigravity accounts via CLIProxy's management API.")
+            }
+
             Section {
                 Defaults.Toggle(key: .enableAIUsage) {
                     Text("Enable AI Usage Tab")
                 }
                 Defaults.Toggle(key: .showAIUsageOnClosedNotch) {
-                    Text("Show compact readout when notch is closed")
+                    Text("Show usage readout when notch is closed")
                 }
                 .disabled(!enableAIUsage)
-                Picker("Closed-notch provider", selection: $aiUsagePinnedProvider) {
-                    Text("Auto (highest usage)").tag("")
-                    Text("Claude").tag("claude")
-                    Text("Codex").tag("codex")
-                    Text("Gemini").tag("gemini")
-                    Text("Antigravity").tag("antigravity")
-                    Text("Cursor").tag("cursor")
-                    Text("Copilot").tag("copilot")
-                    Text("Grok").tag("grok")
-                    Text("OpenRouter").tag("openrouter")
-                    Text("Z.AI").tag("zai")
+
+                Picker("Closed-notch layout", selection: $aiUsageClosedNotchStyle) {
+                    ForEach(AIUsageClosedNotchStyle.allCases, id: \.self) { style in
+                        Text(style.displayName).tag(style)
+                    }
                 }
                 .disabled(!enableAIUsage || !showAIUsageOnClosedNotch)
+
+                if aiUsageClosedNotchStyle == .wings {
+                    Picker("Closed-notch provider", selection: $aiUsagePinnedProvider) {
+                        Text("Auto (highest usage)").tag("")
+                        ForEach(manager.validProviders) { provider in
+                            Text(provider.pickerDisplayName).tag(provider.id)
+                        }
+                        if !aiUsagePinnedProvider.isEmpty
+                            && !manager.validProviders.contains(where: { $0.id == aiUsagePinnedProvider }) {
+                            Text(aiUsagePinnedProvider.capitalized).tag(aiUsagePinnedProvider)
+                        }
+                    }
+                    .disabled(!enableAIUsage || !showAIUsageOnClosedNotch)
+                }
+
                 Picker("Only show on closed notch when", selection: $aiUsageClosedNotchMinPercent) {
                     Text("Always").tag(Double(0))
                     Text("Usage ≥ 25%").tag(Double(25))
@@ -1949,31 +2005,17 @@ struct AIUsageSettings: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     } else {
-                        Text("Not detected")
-                            .foregroundStyle(.red)
+                        Text("Not detected (optional)")
+                            .foregroundStyle(.secondary)
                     }
                 }
 
                 TextField("Custom codexbar path (optional)", text: $aiUsageCustomCLIPath)
                     .textFieldStyle(.roundedBorder)
-
-                HStack {
-                    Button("Refresh Now") {
-                        manager.refresh()
-                    }
-                    .disabled(manager.isLoading || !enableAIUsage)
-
-                    if let updated = manager.lastUpdated {
-                        Spacer()
-                        Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
             } header: {
-                Text("Data Source (CodexBar)")
+                Text("CodexBar (Optional)")
             } footer: {
-                Text("Reads usage quotas from CodexBar's CLI (codexbar usage --format json). Install via Homebrew: brew install --cask steipete/tap/codexbar")
+                Text("Optionally supplements CLIProxy with local CodexBar providers (codexbar usage --format json).")
             }
         }
         .navigationTitle("AI Usage")

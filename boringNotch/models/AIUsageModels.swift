@@ -3,9 +3,22 @@
 //  boringNotch
 //
 
+import Defaults
 import SwiftUI
 
-enum AIProviderKind: Hashable, Equatable {
+enum AIUsageClosedNotchStyle: String, CaseIterable, Defaults.Serializable, Sendable {
+    case bar = "bar"
+    case wings = "wings"
+
+    var displayName: String {
+        switch self {
+        case .bar: return "All accounts bar (below notch)"
+        case .wings: return "Single account wings (beside notch)"
+        }
+    }
+}
+
+enum AIProviderKind: Hashable, Equatable, Sendable {
     case claude
     case codex
     case gemini
@@ -104,11 +117,26 @@ enum AIProviderKind: Hashable, Equatable {
     }
 }
 
-struct AIUsageWindow: Equatable {
+struct AIUsageWindow: Equatable, Sendable {
     let usedPercent: Double
     let windowMinutes: Int?
     let resetsAt: Date?
     let resetDescription: String?
+    let customTag: String?
+
+    init(
+        usedPercent: Double,
+        windowMinutes: Int?,
+        resetsAt: Date?,
+        resetDescription: String?,
+        customTag: String? = nil
+    ) {
+        self.usedPercent = usedPercent
+        self.windowMinutes = windowMinutes
+        self.resetsAt = resetsAt
+        self.resetDescription = resetDescription
+        self.customTag = customTag
+    }
 
     var clampedUsedPercent: Double {
         min(max(usedPercent, 0), 100)
@@ -119,6 +147,9 @@ struct AIUsageWindow: Equatable {
     }
 
     var windowTag: String? {
+        if let customTag, !customTag.isEmpty {
+            return customTag
+        }
         guard let minutes = windowMinutes, minutes > 0 else { return nil }
         if minutes < 60 {
             return "\(minutes)m"
@@ -155,9 +186,48 @@ struct AIUsageWindow: Equatable {
         }
         return nil
     }
+
+    static func parseISO8601(_ value: String) -> Date? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle().parse(trimmed) {
+            return date
+        }
+
+        let fracFormatter = ISO8601DateFormatter()
+        fracFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fracFormatter.date(from: trimmed) {
+            return date
+        }
+
+        let baseFormatter = ISO8601DateFormatter()
+        baseFormatter.formatOptions = [.withInternetDateTime]
+        if let date = baseFormatter.date(from: trimmed) {
+            return date
+        }
+
+        // Handle high-precision fractional seconds (e.g. microseconds like .209518+00:00)
+        if let dotIndex = trimmed.firstIndex(of: ".") {
+            let afterDot = trimmed.index(after: dotIndex)
+            var suffixStart = afterDot
+            while suffixStart < trimmed.endIndex && trimmed[suffixStart].isNumber {
+                suffixStart = trimmed.index(after: suffixStart)
+            }
+            let stripped = String(trimmed[..<dotIndex]) + String(trimmed[suffixStart...])
+            if let date = baseFormatter.date(from: stripped) {
+                return date
+            }
+        }
+
+        return nil
+    }
 }
 
-struct AIProviderCost: Equatable {
+struct AIProviderCost: Equatable, Sendable {
     let used: Double?
     let limit: Double?
     let balance: Double?
@@ -178,7 +248,7 @@ struct AIProviderCost: Equatable {
     }
 }
 
-struct AIProviderUsage: Identifiable, Equatable {
+struct AIProviderUsage: Identifiable, Equatable, Sendable {
     let id: String
     let kind: AIProviderKind
     let primary: AIUsageWindow?
@@ -188,6 +258,47 @@ struct AIProviderUsage: Identifiable, Equatable {
     let planLabel: String?
     let accountEmail: String?
     let errorMessage: String?
+    let source: String?
+
+    init(
+        id: String,
+        kind: AIProviderKind,
+        primary: AIUsageWindow?,
+        secondary: AIUsageWindow?,
+        tertiary: AIUsageWindow?,
+        cost: AIProviderCost?,
+        planLabel: String?,
+        accountEmail: String?,
+        errorMessage: String?,
+        source: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.primary = primary
+        self.secondary = secondary
+        self.tertiary = tertiary
+        self.cost = cost
+        self.planLabel = planLabel
+        self.accountEmail = accountEmail
+        self.errorMessage = errorMessage
+        self.source = source
+    }
+
+    var shortAccountLabel: String? {
+        guard let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !email.isEmpty else { return nil }
+        if let at = email.firstIndex(of: "@") {
+            let prefix = String(email[..<at])
+            if !prefix.isEmpty { return prefix }
+        }
+        return email
+    }
+
+    var compactAccountTag: String? {
+        guard let short = shortAccountLabel else { return nil }
+        if short.count <= 4 { return short }
+        return String(short.prefix(3))
+    }
 
     var primaryUsedPercent: Double {
         primary?.clampedUsedPercent ?? 0
@@ -195,6 +306,9 @@ struct AIProviderUsage: Identifiable, Equatable {
 
     var criticalWindow: AIUsageWindow? {
         if let primary, let secondary {
+            if primary.windowMinutes == secondary.windowMinutes {
+                return secondary.clampedUsedPercent > primary.clampedUsedPercent ? secondary : primary
+            }
             if secondary.clampedUsedPercent >= 80 && secondary.clampedUsedPercent > primary.clampedUsedPercent {
                 return secondary
             }
@@ -205,6 +319,14 @@ struct AIProviderUsage: Identifiable, Equatable {
 
     var criticalUsedPercent: Double {
         criticalWindow?.clampedUsedPercent ?? 0
+    }
+
+    var pickerDisplayName: String {
+        let base = kind.displayName.capitalized
+        if let short = shortAccountLabel {
+            return "\(base) (\(short))"
+        }
+        return base
     }
 
     static func barColor(for usedPercent: Double, accent: Color) -> Color {
@@ -301,20 +423,13 @@ struct CodexBarRateWindow: Decodable {
 
     func toDomain() -> AIUsageWindow? {
         guard let used = usedPercent else { return nil }
-        let parsedDate = resetsAt.flatMap { Self.parseISO8601($0) }
+        let parsedDate = resetsAt.flatMap { AIUsageWindow.parseISO8601($0) }
         return AIUsageWindow(
             usedPercent: used,
             windowMinutes: windowMinutes,
             resetsAt: parsedDate,
             resetDescription: resetDescription
         )
-    }
-
-    private static func parseISO8601(_ value: String) -> Date? {
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value) {
-            return date
-        }
-        return try? Date.ISO8601FormatStyle().parse(value)
     }
 }
 
