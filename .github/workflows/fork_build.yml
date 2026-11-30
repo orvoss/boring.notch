@@ -40,8 +40,9 @@ jobs:
 
       - name: Package App
         run: |
-          APP_PATH="build/DerivedData/Build/Products/Release/boringNotch.app"
-          test -d "$APP_PATH"
+          ls -la build/DerivedData/Build/Products/Release/
+          APP_PATH=$(find build/DerivedData/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
+          test -n "$APP_PATH" && test -d "$APP_PATH"
           ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" build/boringNotch.app.zip
 
       - name: Upload boringNotch.app.zip
