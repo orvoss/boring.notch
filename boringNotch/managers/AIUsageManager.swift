@@ -3,6 +3,7 @@
 //  boringNotch
 //
 
+import AppKit
 import Combine
 import Defaults
 import Foundation
@@ -21,19 +22,34 @@ final class AIUsageManager: ObservableObject {
     private var fetchTask: Task<Void, Never>?
     private var defaultsCancellables = Set<AnyCancellable>()
 
+    @Published var isCodexBarAppInstalled: Bool = false
+
     var highlightedProvider: AIProviderUsage? {
-        providers
-            .filter { $0.primary != nil && $0.errorMessage == nil }
-            .max(by: { $0.primaryUsedPercent < $1.primaryUsedPercent })
+        let pinned = Defaults[.aiUsagePinnedProvider]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let valid = providers.filter { $0.criticalWindow != nil && $0.errorMessage == nil }
+        if !pinned.isEmpty,
+           let match = valid.first(where: { $0.id == pinned || $0.kind.canonicalID == pinned }) {
+            return match
+        }
+        return valid.max(by: { $0.criticalUsedPercent < $1.criticalUsedPercent })
     }
 
-    var isCodexBarAppInstalled: Bool {
+    var closedNotchProvider: AIProviderUsage? {
+        guard let provider = highlightedProvider else { return nil }
+        let minPercent = Defaults[.aiUsageClosedNotchMinPercent]
+        return provider.criticalUsedPercent >= minPercent ? provider : nil
+    }
+
+    private static func detectCodexBarAppInstalled() -> Bool {
         FileManager.default.fileExists(atPath: "/Applications/CodexBar.app")
             || FileManager.default.fileExists(atPath: NSString(string: "~/Applications/CodexBar.app").expandingTildeInPath)
     }
 
     private init() {
         detectedCLIPath = Self.resolveCLIPath(customPath: Defaults[.aiUsageCustomCLIPath])
+        isCodexBarAppInstalled = Self.detectCodexBarAppInstalled()
 
         Defaults.publisher(.enableAIUsage)
             .sink { [weak self] change in
@@ -44,6 +60,9 @@ final class AIUsageManager: ObservableObject {
                         self.refresh()
                     } else {
                         self.stopAutoRefresh()
+                        if BoringViewCoordinator.shared.currentView == .aiUsage {
+                            BoringViewCoordinator.shared.currentView = .home
+                        }
                     }
                 }
             }
@@ -61,6 +80,7 @@ final class AIUsageManager: ObservableObject {
             .store(in: &defaultsCancellables)
 
         Defaults.publisher(.aiUsageCustomCLIPath)
+            .debounce(for: .milliseconds(600), scheduler: DispatchQueue.main)
             .sink { [weak self] change in
                 Task { @MainActor in
                     guard let self else { return }
@@ -68,6 +88,29 @@ final class AIUsageManager: ObservableObject {
                     if Defaults[.enableAIUsage] {
                         self.refresh()
                     }
+                }
+            }
+            .store(in: &defaultsCancellables)
+
+        Defaults.publisher(.aiUsagePinnedProvider)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.objectWillChange.send() }
+            }
+            .store(in: &defaultsCancellables)
+
+        Defaults.publisher(.aiUsageClosedNotchMinPercent)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.objectWillChange.send() }
+            }
+            .store(in: &defaultsCancellables)
+
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard Defaults[.enableAIUsage] else { return }
+                    try? await Task.sleep(for: .seconds(2))
+                    self?.refresh()
                 }
             }
             .store(in: &defaultsCancellables)
@@ -102,6 +145,7 @@ final class AIUsageManager: ObservableObject {
 
         let resolvedPath = Self.resolveCLIPath(customPath: Defaults[.aiUsageCustomCLIPath])
         detectedCLIPath = resolvedPath
+        isCodexBarAppInstalled = Self.detectCodexBarAppInstalled()
 
         guard let executablePath = resolvedPath else {
             providers = []
@@ -212,8 +256,23 @@ final class AIUsageManager: ObservableObject {
                 }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20, execute: timeoutWorkItem)
 
-                let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                final class DataBox: @unchecked Sendable { var data = Data() }
+                let outBox = DataBox()
+                let errBox = DataBox()
+                let group = DispatchGroup()
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    outBox.data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                    group.leave()
+                }
+                group.wait()
+                let stdoutData = outBox.data
+                let stderrData = errBox.data
                 process.waitUntilExit()
                 timeoutWorkItem.cancel()
 
@@ -233,33 +292,64 @@ final class AIUsageManager: ObservableObject {
                     return
                 }
 
-                // Extract JSON payload cleanly in case any leading whitespace/text exists
-                let cleanedData = extractJSONData(from: stdoutData)
                 let decoder = JSONDecoder()
+                let trimmedData = Data(
+                    (String(data: stdoutData, encoding: .utf8) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines).utf8
+                )
+
+                func decodePayloads(_ data: Data) throws -> [CodexBarProviderPayload] {
+                    if let array = try? decoder.decode([CodexBarProviderPayload].self, from: data) {
+                        return array
+                    }
+                    return [try decoder.decode(CodexBarProviderPayload.self, from: data)]
+                }
 
                 do {
                     let payloads: [CodexBarProviderPayload]
-                    if let array = try? decoder.decode([CodexBarProviderPayload].self, from: cleanedData) {
-                        payloads = array
+                    if let direct = try? decodePayloads(trimmedData) {
+                        payloads = direct
                     } else {
-                        let single = try decoder.decode(CodexBarProviderPayload.self, from: cleanedData)
-                        payloads = [single]
+                        payloads = try decodePayloads(extractJSONData(from: stdoutData))
                     }
 
+                    var counts: [String: Int] = [:]
+                    for payload in payloads {
+                        counts[payload.provider.lowercased(), default: 0] += 1
+                    }
+                    var seenIDs = Set<String>()
+
                     let mapped: [AIProviderUsage] = payloads
-                        .map { payload in
+                        .enumerated()
+                        .map { idx, payload in
                             let kind = AIProviderKind(rawID: payload.provider)
                             let identity = payload.usage?.identity ?? payload.identity
+                            let baseID = payload.provider.lowercased()
+                            var id = baseID
+                            if (counts[baseID] ?? 0) > 1 {
+                                if let email = identity?.accountEmail, !email.isEmpty {
+                                    id = "\(baseID)-\(email.lowercased())"
+                                } else {
+                                    id = "\(baseID)-\(idx)"
+                                }
+                            }
+                            if seenIDs.contains(id) {
+                                id = "\(id)-\(idx)"
+                            }
+                            seenIDs.insert(id)
                             return AIProviderUsage(
-                                id: payload.provider.lowercased(),
+                                id: id,
                                 kind: kind,
                                 primary: payload.usage?.primary?.toDomain(),
                                 secondary: payload.usage?.secondary?.toDomain(),
+                                tertiary: payload.usage?.tertiary?.toDomain(),
+                                cost: payload.usage?.providerCost?.toDomain(),
                                 planLabel: identity?.loginMethod,
+                                accountEmail: identity?.accountEmail,
                                 errorMessage: payload.error?.message
                             )
                         }
-                        .filter { $0.primary != nil || $0.secondary != nil || $0.errorMessage != nil }
+                        .filter { $0.primary != nil || $0.secondary != nil || $0.tertiary != nil || $0.cost != nil || $0.errorMessage != nil }
                         .sorted { lhs, rhs in
                             if lhs.kind.sortOrder != rhs.kind.sortOrder {
                                 return lhs.kind.sortOrder < rhs.kind.sortOrder
@@ -278,13 +368,22 @@ final class AIUsageManager: ObservableObject {
     private nonisolated static func extractJSONData(from data: Data) -> Data {
         guard let str = String(data: data, encoding: .utf8) else { return data }
         let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let firstArray = trimmed.firstIndex(of: "["), let lastArray = trimmed.lastIndex(of: "]"), firstArray < lastArray {
-            let slice = String(trimmed[firstArray...lastArray])
-            return Data(slice.utf8)
+        let firstArray = trimmed.firstIndex(of: "[")
+        let firstObj = trimmed.firstIndex(of: "{")
+        let start: String.Index?
+        let closer: Character
+        switch (firstArray, firstObj) {
+        case let (a?, o?):
+            if a < o { start = a; closer = "]" } else { start = o; closer = "}" }
+        case let (a?, nil):
+            start = a; closer = "]"
+        case let (nil, o?):
+            start = o; closer = "}"
+        default:
+            return data
         }
-        if let firstObj = trimmed.firstIndex(of: "{"), let lastObj = trimmed.lastIndex(of: "}"), firstObj < lastObj {
-            let slice = String(trimmed[firstObj...lastObj])
-            return Data(slice.utf8)
+        if let start, let end = trimmed.lastIndex(of: closer), start < end {
+            return Data(String(trimmed[start...end]).utf8)
         }
         return data
     }

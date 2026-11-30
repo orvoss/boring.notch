@@ -22,7 +22,10 @@ struct AIProviderLogoView: View {
                     .fill(foreground)
             case .codex:
                 CodexKnotShape()
-                    .stroke(foreground, style: StrokeStyle(lineWidth: max(1.2, size * 0.11), lineCap: .round, lineJoin: .round))
+                    .stroke(foreground, style: StrokeStyle(lineWidth: max(1.0, size * 0.095), lineCap: .round, lineJoin: .round))
+            case .antigravity:
+                AntigravityLogoShape()
+                    .fill(foreground, style: FillStyle(eoFill: true))
             case .gemini:
                 GeminiSparkleShape()
                     .fill(foreground)
@@ -97,26 +100,58 @@ private struct ClaudeStarburstShape: Shape {
     }
 }
 
-/// OpenAI / Codex 6-petal hexagonal knot
+/// Antigravity upward delta with an inner cutaway chevron
+private struct AntigravityLogoShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height)
+        let ox = rect.midX - s / 2
+        let oy = rect.midY - s / 2
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: ox + x * s, y: oy + y * s)
+        }
+
+        var path = Path()
+        // Outer delta
+        path.move(to: p(0.50, 0.08))
+        path.addLine(to: p(0.94, 0.90))
+        path.addLine(to: p(0.06, 0.90))
+        path.closeSubpath()
+
+        // Inner cutaway chevron (even-odd hole)
+        path.move(to: p(0.50, 0.40))
+        path.addLine(to: p(0.70, 0.76))
+        path.addLine(to: p(0.30, 0.76))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// OpenAI / Codex hexagonal aperture: crisp hexagon with an inner pinwheel
 private struct CodexKnotShape: Shape {
     func path(in rect: CGRect) -> Path {
         var path = Path()
         let center = CGPoint(x: rect.midX, y: rect.midY)
-        let radius = min(rect.width, rect.height) * 0.42
-        let petalRadius = radius * 0.56
+        let outerR = min(rect.width, rect.height) * 0.44
+        let innerR = outerR * 0.34
 
-        for i in 0..<6 {
-            let angle = (Double(i) / 6.0) * .pi * 2.0 - .pi / 2.0
-            let offsetCenter = CGPoint(
-                x: center.x + CGFloat(cos(angle)) * (radius * 0.42),
-                y: center.y + CGFloat(sin(angle)) * (radius * 0.42)
+        func point(_ index: Int, radius: CGFloat) -> CGPoint {
+            let angle = (Double(index) / 6.0) * .pi * 2.0 - .pi / 2.0
+            return CGPoint(
+                x: center.x + CGFloat(cos(angle)) * radius,
+                y: center.y + CGFloat(sin(angle)) * radius
             )
-            path.addEllipse(in: CGRect(
-                x: offsetCenter.x - petalRadius * 0.68,
-                y: offsetCenter.y - petalRadius * 0.68,
-                width: petalRadius * 1.36,
-                height: petalRadius * 1.36
-            ))
+        }
+
+        path.move(to: point(0, radius: outerR))
+        for i in 1..<6 {
+            path.addLine(to: point(i, radius: outerR))
+        }
+        path.closeSubpath()
+
+        // Pinwheel spokes: each outer vertex to the next inner vertex
+        for i in 0..<6 {
+            path.move(to: point(i, radius: outerR))
+            path.addLine(to: point(i + 1, radius: innerR))
         }
         return path
     }

@@ -9,6 +9,7 @@ enum AIProviderKind: Hashable, Equatable {
     case claude
     case codex
     case gemini
+    case antigravity
     case cursor
     case copilot
     case grok
@@ -25,6 +26,8 @@ enum AIProviderKind: Hashable, Equatable {
             self = .codex
         case "gemini", "google", "google-gemini":
             self = .gemini
+        case "antigravity", "google-antigravity", "agy":
+            self = .antigravity
         case "cursor":
             self = .cursor
         case "copilot", "github-copilot":
@@ -45,6 +48,7 @@ enum AIProviderKind: Hashable, Equatable {
         case .claude: return "CLAUDE"
         case .codex: return "CODEX"
         case .gemini: return "GEMINI"
+        case .antigravity: return "ANTIGRAVITY"
         case .cursor: return "CURSOR"
         case .copilot: return "COPILOT"
         case .grok: return "GROK"
@@ -59,6 +63,7 @@ enum AIProviderKind: Hashable, Equatable {
         case .claude: return Color(red: 0.85, green: 0.47, blue: 0.34)      // #D97757
         case .codex: return Color(red: 0.06, green: 0.64, blue: 0.50)       // #10A37F
         case .gemini: return Color(red: 0.31, green: 0.60, blue: 0.95)      // #4E9AF1
+        case .antigravity: return Color(red: 0.50, green: 0.48, blue: 0.98) // #807AFA
         case .cursor: return Color(red: 0.89, green: 0.91, blue: 0.94)      // #E2E8F0
         case .copilot: return Color(red: 0.65, green: 0.55, blue: 0.98)     // #A78BFA
         case .grok: return Color(red: 0.95, green: 0.96, blue: 0.96)        // #F3F4F6
@@ -73,12 +78,28 @@ enum AIProviderKind: Hashable, Equatable {
         case .claude: return 0
         case .codex: return 1
         case .gemini: return 2
-        case .cursor: return 3
-        case .copilot: return 4
-        case .grok: return 5
-        case .openrouter: return 6
-        case .zai: return 7
-        case .other: return 8
+        case .antigravity: return 3
+        case .cursor: return 4
+        case .copilot: return 5
+        case .grok: return 6
+        case .openrouter: return 7
+        case .zai: return 8
+        case .other: return 9
+        }
+    }
+
+    var canonicalID: String {
+        switch self {
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .gemini: return "gemini"
+        case .antigravity: return "antigravity"
+        case .cursor: return "cursor"
+        case .copilot: return "copilot"
+        case .grok: return "grok"
+        case .openrouter: return "openrouter"
+        case .zai: return "zai"
+        case .other(let raw): return raw.lowercased()
         }
     }
 }
@@ -109,6 +130,9 @@ struct AIUsageWindow: Equatable {
     }
 
     func formattedReset(relativeTo now: Date = Date()) -> String? {
+        if clampedUsedPercent <= 0 && (resetDescription == nil || resetDescription?.isEmpty == true) {
+            return nil
+        }
         if let resetsAt {
             let delta = resetsAt.timeIntervalSince(now)
             if delta <= 0 {
@@ -133,16 +157,54 @@ struct AIUsageWindow: Equatable {
     }
 }
 
+struct AIProviderCost: Equatable {
+    let used: Double?
+    let limit: Double?
+    let balance: Double?
+    let currencyCode: String
+
+    var formattedSummary: String? {
+        let symbol = currencyCode.uppercased() == "USD" ? "$" : "\(currencyCode) "
+        if let used, let limit, limit > 0 {
+            return String(format: "%@%.2f/%@%.0f", symbol, used, symbol, limit)
+        }
+        if let balance {
+            return String(format: "%@%.2f left", symbol, balance)
+        }
+        if let used, used > 0 {
+            return String(format: "%@%.2f", symbol, used)
+        }
+        return nil
+    }
+}
+
 struct AIProviderUsage: Identifiable, Equatable {
     let id: String
     let kind: AIProviderKind
     let primary: AIUsageWindow?
     let secondary: AIUsageWindow?
+    let tertiary: AIUsageWindow?
+    let cost: AIProviderCost?
     let planLabel: String?
+    let accountEmail: String?
     let errorMessage: String?
 
     var primaryUsedPercent: Double {
         primary?.clampedUsedPercent ?? 0
+    }
+
+    var criticalWindow: AIUsageWindow? {
+        if let primary, let secondary {
+            if secondary.clampedUsedPercent >= 80 && secondary.clampedUsedPercent > primary.clampedUsedPercent {
+                return secondary
+            }
+            return primary
+        }
+        return primary ?? secondary
+    }
+
+    var criticalUsedPercent: Double {
+        criticalWindow?.clampedUsedPercent ?? 0
     }
 
     static func barColor(for usedPercent: Double, accent: Color) -> Color {
@@ -170,7 +232,44 @@ struct CodexBarUsageSnapshot: Decodable {
     let primary: CodexBarRateWindow?
     let secondary: CodexBarRateWindow?
     let tertiary: CodexBarRateWindow?
+    let providerCost: CodexBarProviderCost?
     let identity: CodexBarIdentity?
+}
+
+struct CodexBarProviderCost: Decodable {
+    let used: Double?
+    let limit: Double?
+    let balance: Double?
+    let remaining: Double?
+    let currencyCode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case used, limit, balance, remaining, currencyCode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func num(_ key: CodingKeys) -> Double? {
+            if let d = try? c.decode(Double.self, forKey: key) { return d }
+            if let i = try? c.decode(Int.self, forKey: key) { return Double(i) }
+            return nil
+        }
+        used = num(.used)
+        limit = num(.limit)
+        balance = num(.balance)
+        remaining = num(.remaining)
+        currencyCode = try? c.decode(String.self, forKey: .currencyCode)
+    }
+
+    func toDomain() -> AIProviderCost? {
+        if used == nil && limit == nil && balance == nil && remaining == nil { return nil }
+        return AIProviderCost(
+            used: used,
+            limit: limit,
+            balance: balance ?? remaining,
+            currencyCode: currencyCode ?? "USD"
+        )
+    }
 }
 
 struct CodexBarRateWindow: Decodable {
@@ -212,14 +311,10 @@ struct CodexBarRateWindow: Decodable {
     }
 
     private static func parseISO8601(_ value: String) -> Date? {
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = withFractional.date(from: value) {
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value) {
             return date
         }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: value)
+        return try? Date.ISO8601FormatStyle().parse(value)
     }
 }
 

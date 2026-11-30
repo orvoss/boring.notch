@@ -204,6 +204,8 @@ extension Defaults.Keys {
     static let aiUsageShowRemaining = Key<Bool>("aiUsageShowRemaining", default: false)
     static let aiUsageRefreshInterval = Key<TimeInterval>("aiUsageRefreshInterval", default: 120)
     static let aiUsageCustomCLIPath = Key<String>("aiUsageCustomCLIPath", default: "")
+    static let aiUsagePinnedProvider = Key<String>("aiUsagePinnedProvider", default: "")
+    static let aiUsageClosedNotchMinPercent = Key<Double>("aiUsageClosedNotchMinPercent", default: 0)
 
     // MARK: Upstream Updates
     static let enableUpstreamUpdateCheck = Key<Bool>("enableUpstreamUpdateCheck", default: true)

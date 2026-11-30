@@ -1888,6 +1888,8 @@ struct AIUsageSettings: View {
     @Default(.aiUsageShowRemaining) var aiUsageShowRemaining
     @Default(.aiUsageRefreshInterval) var aiUsageRefreshInterval
     @Default(.aiUsageCustomCLIPath) var aiUsageCustomCLIPath
+    @Default(.aiUsagePinnedProvider) var aiUsagePinnedProvider
+    @Default(.aiUsageClosedNotchMinPercent) var aiUsageClosedNotchMinPercent
 
     var body: some View {
         Form {
@@ -1899,6 +1901,27 @@ struct AIUsageSettings: View {
                     Text("Show compact readout when notch is closed")
                 }
                 .disabled(!enableAIUsage)
+                Picker("Closed-notch provider", selection: $aiUsagePinnedProvider) {
+                    Text("Auto (highest usage)").tag("")
+                    Text("Claude").tag("claude")
+                    Text("Codex").tag("codex")
+                    Text("Gemini").tag("gemini")
+                    Text("Antigravity").tag("antigravity")
+                    Text("Cursor").tag("cursor")
+                    Text("Copilot").tag("copilot")
+                    Text("Grok").tag("grok")
+                    Text("OpenRouter").tag("openrouter")
+                    Text("Z.AI").tag("zai")
+                }
+                .disabled(!enableAIUsage || !showAIUsageOnClosedNotch)
+                Picker("Only show on closed notch when", selection: $aiUsageClosedNotchMinPercent) {
+                    Text("Always").tag(Double(0))
+                    Text("Usage ≥ 25%").tag(Double(25))
+                    Text("Usage ≥ 50%").tag(Double(50))
+                    Text("Usage ≥ 75%").tag(Double(75))
+                    Text("Usage ≥ 85%").tag(Double(85))
+                }
+                .disabled(!enableAIUsage || !showAIUsageOnClosedNotch)
                 Defaults.Toggle(key: .aiUsageShowRemaining) {
                     Text("Show remaining quota instead of used")
                 }

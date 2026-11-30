@@ -74,9 +74,9 @@ struct ContentView: View {
         } else if !coordinator.expandingView.show && vm.notchState == .closed
             && (!musicManager.isPlaying && musicManager.isPlayerIdle)
             && Defaults[.enableAIUsage] && Defaults[.showAIUsageOnClosedNotch]
-            && aiUsageManager.highlightedProvider != nil && !vm.hideOnClosed
+            && aiUsageManager.closedNotchProvider != nil && !vm.hideOnClosed
         {
-            chinWidth += 96
+            chinWidth += 104
         } else if !coordinator.expandingView.show && vm.notchState == .closed
             && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace]
             && !vm.hideOnClosed
@@ -297,7 +297,7 @@ struct ContentView: View {
                       } else if (!coordinator.expandingView.show || coordinator.expandingView.type == .music) && vm.notchState == .closed && (musicManager.isPlaying || !musicManager.isPlayerIdle) && coordinator.musicLiveActivityEnabled && !vm.hideOnClosed {
                           MusicLiveActivity()
                               .frame(alignment: .center)
-                      } else if !coordinator.expandingView.show && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.enableAIUsage] && Defaults[.showAIUsageOnClosedNotch] && aiUsageManager.highlightedProvider != nil && !vm.hideOnClosed {
+                      } else if !coordinator.expandingView.show && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.enableAIUsage] && Defaults[.showAIUsageOnClosedNotch] && aiUsageManager.closedNotchProvider != nil && !vm.hideOnClosed {
                           AIUsageClosedNotchView()
                               .frame(alignment: .center)
                       } else if !coordinator.expandingView.show && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace] && !vm.hideOnClosed  {
