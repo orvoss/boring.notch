@@ -839,6 +839,8 @@ func lighterColor(from nsColor: NSColor, amount: CGFloat = 0.14) -> Color {
 
 struct About: View {
     @State private var showBuildNumber: Bool = false
+    @State private var copiedMergePrompt: Bool = false
+    @ObservedObject var upstreamManager = UpstreamUpdateManager.shared
     let updaterController: SPUStandardUpdaterController
     @Environment(\.openWindow) var openWindow
     var body: some View {
@@ -871,6 +873,86 @@ struct About: View {
                 }
 
                 UpdaterSettingsView(updater: updaterController.updater)
+
+                Section {
+                    Defaults.Toggle(key: .enableUpstreamUpdateCheck) {
+                        Text("Check upstream for new commits")
+                    }
+
+                    HStack {
+                        Text("Upstream status")
+                        Spacer()
+                        if upstreamManager.isChecking {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else if upstreamManager.hasUpdates {
+                            Text("\(upstreamManager.aheadBy) new commit\(upstreamManager.aheadBy == 1 ? "" : "s")")
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.orange)
+                        } else if let err = upstreamManager.errorMessage {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
+                        } else if upstreamManager.lastChecked != nil {
+                            Text("Up to date")
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("Not checked yet")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let tag = upstreamManager.latestReleaseTag {
+                        HStack {
+                            Text("Latest upstream release")
+                            Spacer()
+                            Text(tag)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if upstreamManager.hasUpdates {
+                        ForEach(upstreamManager.commits.prefix(5)) { commit in
+                            HStack(spacing: 8) {
+                                Text(commit.shortSHA)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Text(commit.title)
+                                    .font(.caption)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+
+                    HStack {
+                        Button("Check Now") {
+                            upstreamManager.checkForUpdates()
+                        }
+                        .disabled(upstreamManager.isChecking)
+
+                        if upstreamManager.hasUpdates {
+                            Button(copiedMergePrompt ? "Copied Prompt!" : "Copy Agent Merge Prompt") {
+                                upstreamManager.copyAgentPrompt()
+                                copiedMergePrompt = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    copiedMergePrompt = false
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        Button("Compare on GitHub") {
+                            upstreamManager.openCompareInBrowser()
+                        }
+                    }
+                } header: {
+                    Text("Upstream Sync (TheBoredTeam/boring.notch)")
+                } footer: {
+                    Text("Compares orvoss/boring.notch (main) against TheBoredTeam/boring.notch (main) so you know when upstream fixes are ready to merge.")
+                }
 
                 HStack(spacing: 30) {
                     Spacer(minLength: 0)

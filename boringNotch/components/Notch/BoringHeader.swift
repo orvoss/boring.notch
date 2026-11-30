@@ -12,7 +12,10 @@ struct BoringHeader: View {
     @EnvironmentObject var vm: BoringViewModel
     @ObservedObject var batteryModel = BatteryStatusViewModel.shared
     @ObservedObject var coordinator = BoringViewCoordinator.shared
+    @ObservedObject var upstreamManager = UpstreamUpdateManager.shared
     @StateObject var tvm = ShelfStateViewModel.shared
+    @State private var showUpstreamPopover = false
+    @State private var copiedMergePrompt = false
     var body: some View {
         HStack(spacing: 0) {
             HStack {
@@ -57,6 +60,80 @@ struct BoringHeader: View {
                                     }
                             }
                             .buttonStyle(PlainButtonStyle())
+                        }
+                        if Defaults[.enableUpstreamUpdateCheck] && upstreamManager.hasUpdates {
+                            Button(action: {
+                                showUpstreamPopover.toggle()
+                            }) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "arrow.triangle.merge")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text("\(upstreamManager.aheadBy)")
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                }
+                                .foregroundStyle(Color(red: 0.90, green: 0.75, blue: 0.48))
+                                .padding(.horizontal, 7)
+                                .frame(height: 24)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.90, green: 0.75, blue: 0.48).opacity(0.16))
+                                        .overlay(
+                                            Capsule()
+                                                .stroke(Color(red: 0.90, green: 0.75, blue: 0.48).opacity(0.45), lineWidth: 1)
+                                        )
+                                )
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                            .help("\(upstreamManager.aheadBy) upstream update(s) available from TheBoredTeam/boring.notch")
+                            .popover(isPresented: $showUpstreamPopover, arrowEdge: .bottom) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text("UPSTREAM UPDATES")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(Color(red: 0.90, green: 0.75, blue: 0.48))
+                                        Spacer()
+                                        Text("+\(upstreamManager.aheadBy)")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    ForEach(upstreamManager.commits.prefix(4)) { commit in
+                                        HStack(spacing: 6) {
+                                            Text(commit.shortSHA)
+                                                .font(.system(size: 9.5, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                            Text(commit.title)
+                                                .font(.system(size: 10.5))
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    Divider()
+
+                                    HStack(spacing: 8) {
+                                        Button(copiedMergePrompt ? "Copied!" : "Copy Agent Prompt") {
+                                            upstreamManager.copyAgentPrompt()
+                                            copiedMergePrompt = true
+                                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                                copiedMergePrompt = false
+                                            }
+                                        }
+                                        .controlSize(.small)
+
+                                        Spacer()
+
+                                        Button("Compare") {
+                                            upstreamManager.openCompareInBrowser()
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                                .padding(10)
+                                .frame(width: 280)
+                            }
+                            .onChange(of: showUpstreamPopover) { _, isPresented in
+                                vm.isBatteryPopoverActive = isPresented
+                            }
                         }
                         if Defaults[.settingsIconInNotch] {
                             Button(action: {

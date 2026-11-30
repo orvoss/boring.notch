@@ -205,5 +205,8 @@ extension Defaults.Keys {
     static let aiUsageRefreshInterval = Key<TimeInterval>("aiUsageRefreshInterval", default: 120)
     static let aiUsageCustomCLIPath = Key<String>("aiUsageCustomCLIPath", default: "")
 
+    // MARK: Upstream Updates
+    static let enableUpstreamUpdateCheck = Key<Bool>("enableUpstreamUpdateCheck", default: true)
+
     static let didClearLegacyURLCacheV1 = Key<Bool>("didClearLegacyURLCache_v1", default: false)
 }
