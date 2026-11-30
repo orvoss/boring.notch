@@ -198,5 +198,12 @@ extension Defaults.Keys {
         }
     }
 
+    // MARK: AI Usage
+    static let enableAIUsage = Key<Bool>("enableAIUsage", default: true)
+    static let showAIUsageOnClosedNotch = Key<Bool>("showAIUsageOnClosedNotch", default: true)
+    static let aiUsageShowRemaining = Key<Bool>("aiUsageShowRemaining", default: false)
+    static let aiUsageRefreshInterval = Key<TimeInterval>("aiUsageRefreshInterval", default: 120)
+    static let aiUsageCustomCLIPath = Key<String>("aiUsageCustomCLIPath", default: "")
+
     static let didClearLegacyURLCacheV1 = Key<Bool>("didClearLegacyURLCache_v1", default: false)
 }

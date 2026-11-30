@@ -143,6 +143,10 @@
 		B1F747F92EC7E94000F841DB /* LottieView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1F747F82EC7E94000F841DB /* LottieView.swift */; };
 		B1FEB4992C7686630066EBBC /* PanGesture.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1FEB4982C7686630066EBBC /* PanGesture.swift */; };
 		F38DE6482D8243E7008B5C6D /* BatteryActivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F38DE6472D8243E2008B5C6D /* BatteryActivityManager.swift */; };
+		A10000022F00000100AA0001 /* AIUsageModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000012F00000100AA0001 /* AIUsageModels.swift */; };
+		A10000042F00000100AA0001 /* AIUsageManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000032F00000100AA0001 /* AIUsageManager.swift */; };
+		A10000062F00000100AA0001 /* AIProviderLogoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000052F00000100AA0001 /* AIProviderLogoView.swift */; };
+		A10000082F00000100AA0001 /* AIUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000072F00000100AA0001 /* AIUsageView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -309,6 +313,10 @@
 		B1F747F82EC7E94000F841DB /* LottieView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LottieView.swift; sourceTree = "<group>"; };
 		B1FEB4982C7686630066EBBC /* PanGesture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanGesture.swift; sourceTree = "<group>"; };
 		F38DE6472D8243E2008B5C6D /* BatteryActivityManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatteryActivityManager.swift; sourceTree = "<group>"; };
+		A10000012F00000100AA0001 /* AIUsageModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageModels.swift; sourceTree = "<group>"; };
+		A10000032F00000100AA0001 /* AIUsageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageManager.swift; sourceTree = "<group>"; };
+		A10000052F00000100AA0001 /* AIProviderLogoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIProviderLogoView.swift; sourceTree = "<group>"; };
+		A10000072F00000100AA0001 /* AIUsageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -488,6 +496,7 @@
 			children = (
 				B141C23B2CA5F50900AC8CC8 /* Onboarding */,
 				B1C448992C97375A001F0858 /* Tips */,
+				A10000092F00000100AA0001 /* AIUsage */,
 				14C08BB72C8DE49E000F8AA0 /* Calendar */,
 				9A987A042C73CA66005CA465 /* Shelf */,
 				149E0B982C737D26006418B1 /* Webcam */,
@@ -518,6 +527,7 @@
 				14C08BB52C8DE42D000F8AA0 /* CalendarManager.swift */,
 				B1F0A0012E60000100000001 /* BrightnessManager.swift */,
 				59D8C23B2E589FAA00147B33 /* VolumeManager.swift */,
+				A10000032F00000100AA0001 /* AIUsageManager.swift */,
 			);
 			path = managers;
 			sourceTree = "<group>";
@@ -528,6 +538,15 @@
 				149E0B992C737D40006418B1 /* WebcamView.swift */,
 			);
 			path = Webcam;
+			sourceTree = "<group>";
+		};
+		A10000092F00000100AA0001 /* AIUsage */ = {
+			isa = PBXGroup;
+			children = (
+				A10000052F00000100AA0001 /* AIProviderLogoView.swift */,
+				A10000072F00000100AA0001 /* AIUsageView.swift */,
+			);
+			path = AIUsage;
 			sourceTree = "<group>";
 		};
 		14C08BB72C8DE49E000F8AA0 /* Calendar */ = {
@@ -634,6 +653,7 @@
 				14D570C82C5F38890011E668 /* BoringViewModel.swift */,
 				14D570CA2C5F4B2C0011E668 /* BatteryStatusViewModel.swift */,
 				1153BD902D986DB300979FB0 /* PlaybackState.swift */,
+				A10000012F00000100AA0001 /* AIUsageModels.swift */,
 			);
 			path = models;
 			sourceTree = "<group>";
@@ -995,6 +1015,10 @@
 				118EBE3B2E9720C500D54B5A /* ShelfStateViewModel.swift in Sources */,
 				11F747CE2EC75CEA00F841DB /* DragPreviewView.swift in Sources */,
 				F38DE6482D8243E7008B5C6D /* BatteryActivityManager.swift in Sources */,
+				A10000022F00000100AA0001 /* AIUsageModels.swift in Sources */,
+				A10000042F00000100AA0001 /* AIUsageManager.swift in Sources */,
+				A10000062F00000100AA0001 /* AIProviderLogoView.swift in Sources */,
+				A10000082F00000100AA0001 /* AIUsageView.swift in Sources */,
 				B10348D92C74E56000475897 /* ConditionalModifier.swift in Sources */,
 				118D1FD12E98FF5F00A2FF63 /* SharingStateManager.swift in Sources */,
 				14D570C22C5EAFBF0011E668 /* EmptyState.swift in Sources */,

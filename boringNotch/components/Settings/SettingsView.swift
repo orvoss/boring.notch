@@ -51,6 +51,9 @@ struct SettingsView: View {
                 NavigationLink(value: "Shelf") {
                     Label("Shelf", systemImage: "books.vertical")
                 }
+                NavigationLink(value: "AIUsage") {
+                    Label("AI Usage", systemImage: "chart.bar.fill")
+                }
                 NavigationLink(value: "Shortcuts") {
                     Label("Shortcuts", systemImage: "keyboard")
                 }
@@ -85,6 +88,8 @@ struct SettingsView: View {
                     Charge()
                 case "Shelf":
                     Shelf()
+                case "AIUsage":
+                    AIUsageSettings()
                 case "Shortcuts":
                     Shortcuts()
                 case "Extensions":
@@ -1791,6 +1796,82 @@ func warningBadge(_ text: String, _ description: String) -> some View {
             }
             Spacer()
         }
+    }
+}
+
+struct AIUsageSettings: View {
+    @ObservedObject var manager = AIUsageManager.shared
+    @Default(.enableAIUsage) var enableAIUsage
+    @Default(.showAIUsageOnClosedNotch) var showAIUsageOnClosedNotch
+    @Default(.aiUsageShowRemaining) var aiUsageShowRemaining
+    @Default(.aiUsageRefreshInterval) var aiUsageRefreshInterval
+    @Default(.aiUsageCustomCLIPath) var aiUsageCustomCLIPath
+
+    var body: some View {
+        Form {
+            Section {
+                Defaults.Toggle(key: .enableAIUsage) {
+                    Text("Enable AI Usage Tab")
+                }
+                Defaults.Toggle(key: .showAIUsageOnClosedNotch) {
+                    Text("Show compact readout when notch is closed")
+                }
+                .disabled(!enableAIUsage)
+                Defaults.Toggle(key: .aiUsageShowRemaining) {
+                    Text("Show remaining quota instead of used")
+                }
+                .disabled(!enableAIUsage)
+
+                Picker("Refresh interval", selection: $aiUsageRefreshInterval) {
+                    Text("1 minute").tag(TimeInterval(60))
+                    Text("2 minutes").tag(TimeInterval(120))
+                    Text("5 minutes").tag(TimeInterval(300))
+                    Text("10 minutes").tag(TimeInterval(600))
+                }
+                .disabled(!enableAIUsage)
+            } header: {
+                Text("Display")
+            }
+
+            Section {
+                HStack {
+                    Text("CodexBar CLI")
+                    Spacer()
+                    if let path = manager.detectedCLIPath {
+                        Text(path)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("Not detected")
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                TextField("Custom codexbar path (optional)", text: $aiUsageCustomCLIPath)
+                    .textFieldStyle(.roundedBorder)
+
+                HStack {
+                    Button("Refresh Now") {
+                        manager.refresh()
+                    }
+                    .disabled(manager.isLoading || !enableAIUsage)
+
+                    if let updated = manager.lastUpdated {
+                        Spacer()
+                        Text("Updated \(updated.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                Text("Data Source (CodexBar)")
+            } footer: {
+                Text("Reads usage quotas from CodexBar's CLI (codexbar usage --format json). Install via Homebrew: brew install --cask steipete/tap/codexbar")
+            }
+        }
+        .navigationTitle("AI Usage")
     }
 }
 

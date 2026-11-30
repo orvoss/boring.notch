@@ -1,0 +1,236 @@
+//
+//  AIUsageModels.swift
+//  boringNotch
+//
+
+import SwiftUI
+
+enum AIProviderKind: Hashable, Equatable {
+    case claude
+    case codex
+    case gemini
+    case cursor
+    case copilot
+    case grok
+    case openrouter
+    case zai
+    case other(String)
+
+    init(rawID: String) {
+        let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "claude", "anthropic", "claude-code":
+            self = .claude
+        case "codex", "openai", "chatgpt":
+            self = .codex
+        case "gemini", "google", "google-gemini":
+            self = .gemini
+        case "cursor":
+            self = .cursor
+        case "copilot", "github-copilot":
+            self = .copilot
+        case "grok", "xai":
+            self = .grok
+        case "openrouter":
+            self = .openrouter
+        case "zai", "z.ai", "glm":
+            self = .zai
+        default:
+            self = .other(rawID)
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .claude: return "CLAUDE"
+        case .codex: return "CODEX"
+        case .gemini: return "GEMINI"
+        case .cursor: return "CURSOR"
+        case .copilot: return "COPILOT"
+        case .grok: return "GROK"
+        case .openrouter: return "ROUTER"
+        case .zai: return "Z.AI"
+        case .other(let name): return name.uppercased()
+        }
+    }
+
+    var accentColor: Color {
+        switch self {
+        case .claude: return Color(red: 0.85, green: 0.47, blue: 0.34)      // #D97757
+        case .codex: return Color(red: 0.06, green: 0.64, blue: 0.50)       // #10A37F
+        case .gemini: return Color(red: 0.31, green: 0.60, blue: 0.95)      // #4E9AF1
+        case .cursor: return Color(red: 0.89, green: 0.91, blue: 0.94)      // #E2E8F0
+        case .copilot: return Color(red: 0.65, green: 0.55, blue: 0.98)     // #A78BFA
+        case .grok: return Color(red: 0.95, green: 0.96, blue: 0.96)        // #F3F4F6
+        case .openrouter: return Color(red: 0.48, green: 0.64, blue: 0.97)  // #7AA2F7
+        case .zai: return Color(red: 0.45, green: 0.85, blue: 0.79)         // #73DAC9
+        case .other: return Color(red: 0.60, green: 0.75, blue: 0.95)
+        }
+    }
+
+    var sortOrder: Int {
+        switch self {
+        case .claude: return 0
+        case .codex: return 1
+        case .gemini: return 2
+        case .cursor: return 3
+        case .copilot: return 4
+        case .grok: return 5
+        case .openrouter: return 6
+        case .zai: return 7
+        case .other: return 8
+        }
+    }
+}
+
+struct AIUsageWindow: Equatable {
+    let usedPercent: Double
+    let windowMinutes: Int?
+    let resetsAt: Date?
+    let resetDescription: String?
+
+    var clampedUsedPercent: Double {
+        min(max(usedPercent, 0), 100)
+    }
+
+    var remainingPercent: Double {
+        max(0, 100 - clampedUsedPercent)
+    }
+
+    var windowTag: String? {
+        guard let minutes = windowMinutes, minutes > 0 else { return nil }
+        if minutes < 60 {
+            return "\(minutes)m"
+        } else if minutes < 1440 {
+            return "\(minutes / 60)h"
+        } else {
+            return "\(minutes / 1440)d"
+        }
+    }
+
+    func formattedReset(relativeTo now: Date = Date()) -> String? {
+        if let resetsAt {
+            let delta = resetsAt.timeIntervalSince(now)
+            if delta <= 0 {
+                return "reset"
+            }
+            let totalMinutes = Int(delta / 60)
+            let days = totalMinutes / 1440
+            let hours = (totalMinutes % 1440) / 60
+            let mins = totalMinutes % 60
+            if days > 0 {
+                return "\(days)d \(hours)h"
+            } else if hours > 0 {
+                return "\(hours)h \(mins)m"
+            } else {
+                return "\(max(1, mins))m"
+            }
+        }
+        if let desc = resetDescription, !desc.isEmpty {
+            return desc
+        }
+        return nil
+    }
+}
+
+struct AIProviderUsage: Identifiable, Equatable {
+    let id: String
+    let kind: AIProviderKind
+    let primary: AIUsageWindow?
+    let secondary: AIUsageWindow?
+    let planLabel: String?
+    let errorMessage: String?
+
+    var primaryUsedPercent: Double {
+        primary?.clampedUsedPercent ?? 0
+    }
+
+    static func barColor(for usedPercent: Double, accent: Color) -> Color {
+        if usedPercent >= 85 {
+            return Color(red: 0.88, green: 0.42, blue: 0.46) // Omarchy critical #E06C75
+        } else if usedPercent >= 65 {
+            return Color(red: 0.90, green: 0.75, blue: 0.48) // Omarchy warning #E5C07B
+        } else {
+            return accent
+        }
+    }
+}
+
+// MARK: - CodexBar CLI JSON Decoding
+
+struct CodexBarProviderPayload: Decodable {
+    let provider: String
+    let source: String?
+    let usage: CodexBarUsageSnapshot?
+    let identity: CodexBarIdentity?
+    let error: CodexBarErrorPayload?
+}
+
+struct CodexBarUsageSnapshot: Decodable {
+    let primary: CodexBarRateWindow?
+    let secondary: CodexBarRateWindow?
+    let tertiary: CodexBarRateWindow?
+    let identity: CodexBarIdentity?
+}
+
+struct CodexBarRateWindow: Decodable {
+    let usedPercent: Double?
+    let windowMinutes: Int?
+    let resetsAt: String?
+    let resetDescription: String?
+
+    enum CodingKeys: String, CodingKey {
+        case usedPercent
+        case windowMinutes
+        case resetsAt
+        case resetDescription
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if let d = try? container.decode(Double.self, forKey: .usedPercent) {
+            usedPercent = d
+        } else if let i = try? container.decode(Int.self, forKey: .usedPercent) {
+            usedPercent = Double(i)
+        } else {
+            usedPercent = nil
+        }
+        windowMinutes = try? container.decode(Int.self, forKey: .windowMinutes)
+        resetsAt = try? container.decode(String.self, forKey: .resetsAt)
+        resetDescription = try? container.decode(String.self, forKey: .resetDescription)
+    }
+
+    func toDomain() -> AIUsageWindow? {
+        guard let used = usedPercent else { return nil }
+        let parsedDate = resetsAt.flatMap { Self.parseISO8601($0) }
+        return AIUsageWindow(
+            usedPercent: used,
+            windowMinutes: windowMinutes,
+            resetsAt: parsedDate,
+            resetDescription: resetDescription
+        )
+    }
+
+    private static func parseISO8601(_ value: String) -> Date? {
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFractional.date(from: value) {
+            return date
+        }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: value)
+    }
+}
+
+struct CodexBarIdentity: Decodable {
+    let providerID: String?
+    let loginMethod: String?
+    let accountEmail: String?
+}
+
+struct CodexBarErrorPayload: Decodable {
+    let code: String?
+    let kind: String?
+    let message: String?
+}
