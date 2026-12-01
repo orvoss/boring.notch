@@ -7,13 +7,13 @@ import Defaults
 import SwiftUI
 
 enum AIUsageClosedNotchStyle: String, CaseIterable, Defaults.Serializable, Sendable {
-    case bar = "bar"
     case wings = "wings"
+    case bar = "bar"
 
     var displayName: String {
         switch self {
-        case .bar: return "All accounts bar (below notch)"
-        case .wings: return "Single account wings (beside notch)"
+        case .wings: return "Beside notch (wings)"
+        case .bar: return "Below notch (all accounts bar)"
         }
     }
 }

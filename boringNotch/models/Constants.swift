@@ -201,7 +201,7 @@ extension Defaults.Keys {
     // MARK: AI Usage
     static let enableAIUsage = Key<Bool>("enableAIUsage", default: true)
     static let showAIUsageOnClosedNotch = Key<Bool>("showAIUsageOnClosedNotch", default: true)
-    static let aiUsageClosedNotchStyle = Key<AIUsageClosedNotchStyle>("aiUsageClosedNotchStyle", default: .bar)
+    static let aiUsageClosedNotchStyle = Key<AIUsageClosedNotchStyle>("aiUsageClosedNotchStyle", default: .wings)
     static let aiUsageShowRemaining = Key<Bool>("aiUsageShowRemaining", default: false)
     static let aiUsageRefreshInterval = Key<TimeInterval>("aiUsageRefreshInterval", default: 120)
     static let aiUsageCustomCLIPath = Key<String>("aiUsageCustomCLIPath", default: "")

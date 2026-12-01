@@ -542,20 +542,22 @@ struct AIUsageClosedNotchView: View {
             )
 
             VStack(spacing: 0) {
-                // Physical camera notch area (fixed width so it never stretches to full window width)
+                // Match ContentView's idle closed notch width (closedNotchSize.width - 20)
+                // so NotchShape's vertical walls (+28 horizontal padding - 12 top corner radii)
+                // align flush with the physical MacBook camera notch edges.
                 Color.clear
                     .frame(
-                        width: max(0, vm.closedNotchSize.width - cornerRadiusInsets.closed.bottom * 2),
+                        width: max(0, vm.closedNotchSize.width - 20),
                         height: vm.effectiveClosedNotchHeight
                     )
 
-                // Readable all-accounts strip directly below the camera notch
-                HStack(spacing: 10) {
+                // Slim all-accounts strip directly below the camera notch
+                HStack(spacing: 8) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, provider in
                         if index > 0 {
                             Rectangle()
                                 .fill(Color.white.opacity(0.16))
-                                .frame(width: 1, height: 18)
+                                .frame(width: 1, height: 11)
                         }
                         closedAccountPill(
                             provider: provider,
@@ -563,9 +565,9 @@ struct AIUsageClosedNotchView: View {
                         )
                     }
                 }
-                .padding(.horizontal, 6)
-                .padding(.top, 2)
-                .padding(.bottom, 7)
+                .padding(.horizontal, 4)
+                .padding(.top, 1)
+                .padding(.bottom, 6)
             }
         }
     }
@@ -574,17 +576,14 @@ struct AIUsageClosedNotchView: View {
         let primary = provider.primary ?? provider.secondary
         let secondary = provider.primary != nil ? provider.secondary : nil
         let critWindow = provider.criticalWindow
-        let critUsed = critWindow?.clampedUsedPercent ?? 0
-        let critDisplay = critWindow.map { showRemaining ? $0.remainingPercent : $0.clampedUsedPercent } ?? 0
         let accent = provider.kind.accentColor
-        let barColor = AIProviderUsage.barColor(for: critUsed, accent: accent)
 
-        return HStack(spacing: 5) {
-            AIProviderLogoView(kind: provider.kind, size: 13.5)
+        return HStack(spacing: 4) {
+            AIProviderLogoView(kind: provider.kind, size: 11.5)
 
             if showAccountTag, let tag = provider.compactAccountTag {
                 Text(tag)
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.62))
                     .lineLimit(1)
                     .fixedSize()
@@ -601,21 +600,21 @@ struct AIUsageClosedNotchView: View {
                     let pShort = shortWindowLabel(primary, fallback: "5h")
                     let sShort = shortWindowLabel(secondary, fallback: "7d")
 
-                    HStack(spacing: 3) {
+                    HStack(spacing: 2.5) {
                         Text(pShort)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.5))
                         Text("\(Int(pDisplay.rounded()))%")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(pColor)
                         Text("·")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.32))
                         Text(sShort)
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.5))
                         Text("\(Int(sDisplay.rounded()))%")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(sColor)
                     }
                     .fixedSize()
@@ -624,30 +623,19 @@ struct AIUsageClosedNotchView: View {
                     let shownDisplay = showRemaining ? shown.remainingPercent : shown.clampedUsedPercent
                     let shownColor = AIProviderUsage.barColor(for: shown.clampedUsedPercent, accent: accent)
                     let shownTag = shortWindowLabel(shown, fallback: "5h")
-                    HStack(spacing: 3) {
+                    HStack(spacing: 2.5) {
                         if !showAccountTag {
                             Text(shownTag)
-                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .font(.system(size: 9, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.white.opacity(0.5))
                         }
                         Text("\(Int(shownDisplay.rounded()))%")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                             .foregroundStyle(shownColor)
                     }
                     .fixedSize()
                 }
             }
-        }
-        .padding(.bottom, 6)
-        .overlay(alignment: .bottom) {
-            OmarchyBarMeter(
-                fraction: critDisplay / 100.0,
-                fillColor: barColor,
-                height: 3,
-                segments: 6,
-                segmentSpacing: 1.5,
-                cornerRadius: 1
-            )
         }
     }
 
@@ -672,84 +660,59 @@ struct AIUsageClosedNotchView: View {
         return tag
     }
 
-    // MARK: - Readable Wings (Single Account Beside Notch)
+    // MARK: - Compact Wings (Flush Beside Notch)
 
     @ViewBuilder
     private var wingsView: some View {
-        if let provider = manager.closedNotchProvider, let primary = provider.primary ?? provider.secondary {
-            let secondary = provider.primary != nil ? provider.secondary : nil
-            let pDisplay = showRemaining ? primary.remainingPercent : primary.clampedUsedPercent
-            let pColor = AIProviderUsage.barColor(for: primary.clampedUsedPercent, accent: provider.kind.accentColor)
-            let sideHeight = max(20, vm.effectiveClosedNotchHeight - 8)
+        if let provider = manager.closedNotchProvider, let window = provider.criticalWindow {
+            let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
+            let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
+            let sideHeight = max(18, vm.effectiveClosedNotchHeight - 8)
+            let wingWidth: CGFloat = 48
 
             HStack(spacing: 0) {
-                // Left wing: larger logo + readable bar(s)
-                HStack(spacing: 6) {
-                    AIProviderLogoView(kind: provider.kind, size: min(16, max(12, sideHeight - 6)))
+                // Left wing: crisp provider logo + segmented bar
+                HStack(spacing: 4.5) {
+                    AIProviderLogoView(
+                        kind: provider.kind,
+                        size: min(15, max(12, sideHeight - 6))
+                    )
 
-                    if let secondary {
-                        let sDisplay = showRemaining ? secondary.remainingPercent : secondary.clampedUsedPercent
-                        let sColor = AIProviderUsage.barColor(for: secondary.clampedUsedPercent, accent: provider.kind.accentColor.opacity(0.8))
-                        VStack(spacing: 3.5) {
-                            OmarchyBarMeter(fraction: pDisplay / 100.0, fillColor: pColor, height: 5.5, segments: 8)
-                            OmarchyBarMeter(fraction: sDisplay / 100.0, fillColor: sColor, height: 5.5, segments: 8)
-                        }
-                        .frame(width: 48)
-                    } else {
-                        OmarchyBarMeter(fraction: pDisplay / 100.0, fillColor: pColor, height: 8, segments: 8)
-                            .frame(width: 48)
-                    }
+                    OmarchyBarMeter(
+                        fraction: displayPercent / 100.0,
+                        fillColor: color,
+                        height: 6,
+                        segments: 5,
+                        segmentSpacing: 1.5,
+                        cornerRadius: 1.5
+                    )
+                    .frame(width: 26)
                 }
-                .padding(.leading, 4)
-                .frame(width: 78, height: sideHeight, alignment: .leading)
+                .frame(width: wingWidth, height: sideHeight, alignment: .leading)
 
-                // Notch camera cutout spacer
+                // Physical camera notch cutout spacer (closedNotchSize.width already adds +4pt
+                // over the hardware bezel, giving clean clearance on both sides without bloating width)
                 Rectangle()
                     .fill(.black)
-                    .frame(width: vm.closedNotchSize.width - cornerRadiusInsets.closed.top)
+                    .frame(width: vm.closedNotchSize.width)
 
-                // Right wing: readable 5h + 7d numbers
-                Group {
-                    if let secondary {
-                        let sDisplay = showRemaining ? secondary.remainingPercent : secondary.clampedUsedPercent
-                        let sColor = AIProviderUsage.barColor(for: secondary.clampedUsedPercent, accent: provider.kind.accentColor.opacity(0.8))
-                        VStack(alignment: .trailing, spacing: 1) {
-                            HStack(spacing: 3) {
-                                Text(shortWindowLabel(primary, fallback: "5h"))
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                Text("\(Int(pDisplay.rounded()))%")
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(pColor)
-                                    .frame(width: 30, alignment: .trailing)
-                            }
-                            HStack(spacing: 3) {
-                                Text(shortWindowLabel(secondary, fallback: "7d"))
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                Text("\(Int(sDisplay.rounded()))%")
-                                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(sColor)
-                                    .frame(width: 30, alignment: .trailing)
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 4) {
-                            if let tag = primary.windowTag {
-                                Text(tag)
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.55))
-                                    .fixedSize()
-                            }
-                            Text("\(Int(pDisplay.rounded()))%")
-                                .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                .foregroundStyle(pColor)
-                                .fixedSize()
-                        }
+                // Right wing: window tag + bold percentage
+                HStack(spacing: 2.5) {
+                    if let tag = window.windowTag {
+                        Text(shortWindowLabel(window, fallback: tag))
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .lineLimit(1)
                     }
+
+                    Text("\(Int(displayPercent.rounded()))%")
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .layoutPriority(1)
                 }
-                .padding(.trailing, 4)
-                .frame(width: 78, height: sideHeight, alignment: .trailing)
+                .minimumScaleFactor(0.85)
+                .frame(width: wingWidth, height: sideHeight, alignment: .trailing)
             }
             .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
         }
