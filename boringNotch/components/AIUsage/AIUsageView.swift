@@ -660,61 +660,94 @@ struct AIUsageClosedNotchView: View {
         return tag
     }
 
-    // MARK: - Compact Wings (Flush Beside Notch)
+    // MARK: - Compact Wings (Flush Beside Notch, ~259pt Matching Music Live Activity)
 
     @ViewBuilder
     private var wingsView: some View {
-        if let provider = manager.closedNotchProvider, let window = provider.criticalWindow {
-            let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
-            let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
-            let sideHeight = max(18, vm.effectiveClosedNotchHeight - 8)
-            let wingWidth: CGFloat = 48
+        let wingProviders = manager.closedNotchWingProviders
+        let wingWidth: CGFloat = 26
+        let sideHeight = max(20, vm.effectiveClosedNotchHeight - 4)
+        let logoSize = min(11, max(9, vm.effectiveClosedNotchHeight * 0.34))
+
+        if wingProviders.count >= 2 {
+            let leftProvider = wingProviders[0]
+            let rightProvider = wingProviders[1]
 
             HStack(spacing: 0) {
-                // Left wing: crisp provider logo + segmented bar
-                HStack(spacing: 4.5) {
-                    AIProviderLogoView(
-                        kind: provider.kind,
-                        size: min(15, max(12, sideHeight - 6))
-                    )
+                stackedProviderWing(provider: leftProvider, logoSize: logoSize)
+                    .frame(width: wingWidth, height: sideHeight, alignment: .center)
+
+                // Physical camera notch cutout spacer (closedNotchSize.width is hardware + 4pt;
+                // +2pt gives ~5pt visual clearance on each side while matching Music Live Activity width)
+                Rectangle()
+                    .fill(.black)
+                    .frame(width: vm.closedNotchSize.width + 2)
+
+                stackedProviderWing(provider: rightProvider, logoSize: logoSize)
+                    .frame(width: wingWidth, height: sideHeight, alignment: .center)
+            }
+            .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
+        } else if let provider = wingProviders.first, let window = provider.criticalWindow {
+            let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
+            let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
+
+            HStack(spacing: 0) {
+                // Single-provider left wing: logo over compact 5-segment bar
+                VStack(spacing: 2.5) {
+                    AIProviderLogoView(kind: provider.kind, size: min(12, max(10, logoSize + 1)))
 
                     OmarchyBarMeter(
                         fraction: displayPercent / 100.0,
                         fillColor: color,
-                        height: 6,
+                        height: 3.5,
                         segments: 5,
-                        segmentSpacing: 1.5,
-                        cornerRadius: 1.5
+                        segmentSpacing: 1,
+                        cornerRadius: 1
                     )
-                    .frame(width: 26)
+                    .frame(width: 22)
                 }
-                .frame(width: wingWidth, height: sideHeight, alignment: .leading)
+                .frame(width: wingWidth, height: sideHeight, alignment: .center)
 
-                // Physical camera notch cutout spacer (closedNotchSize.width already adds +4pt
-                // over the hardware bezel, giving clean clearance on both sides without bloating width)
                 Rectangle()
                     .fill(.black)
-                    .frame(width: vm.closedNotchSize.width)
+                    .frame(width: vm.closedNotchSize.width + 2)
 
-                // Right wing: window tag + bold percentage
-                HStack(spacing: 2.5) {
+                // Single-provider right wing: percentage over window tag
+                VStack(spacing: 0.5) {
+                    Text("\(Int(displayPercent.rounded()))%")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+
                     if let tag = window.windowTag {
                         Text(shortWindowLabel(window, fallback: tag))
-                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.5))
                             .lineLimit(1)
                     }
-
-                    Text("\(Int(displayPercent.rounded()))%")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
-                        .foregroundStyle(color)
-                        .lineLimit(1)
-                        .layoutPriority(1)
                 }
-                .minimumScaleFactor(0.85)
-                .frame(width: wingWidth, height: sideHeight, alignment: .trailing)
+                .frame(width: wingWidth, height: sideHeight, alignment: .center)
             }
             .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
+        }
+    }
+
+    @ViewBuilder
+    private func stackedProviderWing(provider: AIProviderUsage, logoSize: CGFloat) -> some View {
+        if let window = provider.criticalWindow {
+            let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
+            let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
+
+            VStack(spacing: 1.5) {
+                AIProviderLogoView(kind: provider.kind, size: logoSize)
+
+                Text("\(Int(displayPercent.rounded()))%")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
         }
     }
 }

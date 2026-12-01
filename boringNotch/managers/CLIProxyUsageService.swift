@@ -70,7 +70,6 @@ enum CLIProxyUsageService {
 
         let activeFiles = files.filter { file in
             guard file.disabled != true,
-                  file.unavailable != true,
                   file.status?.lowercased() != "error",
                   let authIndex = file.authIndex, !authIndex.isEmpty else {
                 return false
@@ -361,28 +360,46 @@ enum CLIProxyUsageService {
         var worstGemini: (remaining: Double, resetAt: Date?)?
         var worstClaude: (remaining: Double, resetAt: Date?)?
 
+        func updateWorst(
+            _ current: inout (remaining: Double, resetAt: Date?)?,
+            remaining: Double,
+            resetDate: Date?
+        ) {
+            guard let existing = current else {
+                current = (remaining, resetDate)
+                return
+            }
+            if remaining < existing.remaining {
+                current = (remaining, resetDate)
+            } else if remaining == existing.remaining, existing.resetAt == nil, resetDate != nil {
+                current = (remaining, resetDate)
+            }
+        }
+
         for (modelName, entry) in models {
             let lower = modelName.lowercased()
-            // Skip preview tab models which lack resetTime
+            // Skip preview tab models which lack meaningful quota buckets
             if lower.hasPrefix("tab_") { continue }
-            guard let qi = entry.quotaInfo,
-                  let remaining = qi.remainingFraction,
-                  let resetStr = qi.resetTime, !resetStr.isEmpty else {
-                continue
-            }
+            guard let qi = entry.quotaInfo else { continue }
 
-            let resetDate = AIUsageWindow.parseISO8601(resetStr)
-            let isGemini = lower.hasPrefix("gemini-") || entry.modelProvider == "MODEL_PROVIDER_GOOGLE"
-            let isClaudeOrGPT = lower.hasPrefix("claude-") || lower.hasPrefix("gpt-") || entry.modelProvider == "MODEL_PROVIDER_ANTHROPIC"
+            let resetDate = qi.resetTime.flatMap { str -> Date? in
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : AIUsageWindow.parseISO8601(trimmed)
+            }
+            // Google proto3 JSON omits remainingFraction when 0.0 (100% used) and may omit resetTime when untouched.
+            guard qi.remainingFraction != nil || resetDate != nil else { continue }
+            let remaining = min(max(qi.remainingFraction ?? 0.0, 0.0), 1.0)
+
+            let isGemini = lower.hasPrefix("gemini") || entry.modelProvider == "MODEL_PROVIDER_GOOGLE"
+            let isClaudeOrGPT = lower.hasPrefix("claude")
+                || lower.hasPrefix("gpt")
+                || entry.modelProvider == "MODEL_PROVIDER_ANTHROPIC"
+                || entry.modelProvider == "MODEL_PROVIDER_OPENAI"
 
             if isGemini {
-                if worstGemini == nil || remaining < worstGemini!.remaining {
-                    worstGemini = (remaining, resetDate)
-                }
+                updateWorst(&worstGemini, remaining: remaining, resetDate: resetDate)
             } else if isClaudeOrGPT {
-                if worstClaude == nil || remaining < worstClaude!.remaining {
-                    worstClaude = (remaining, resetDate)
-                }
+                updateWorst(&worstClaude, remaining: remaining, resetDate: resetDate)
             }
         }
 

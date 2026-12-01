@@ -92,7 +92,7 @@ struct ContentView: View {
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
         } else if isShowingClosedAIUsage {
             if Defaults[.aiUsageClosedNotchStyle] == .wings {
-                chinWidth += 96
+                chinWidth += 54
             }
         } else if !coordinator.expandingView.show && vm.notchState == .closed
             && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace]

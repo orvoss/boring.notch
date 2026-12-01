@@ -55,12 +55,71 @@ final class AIUsageManager: ObservableObject {
     var closedNotchProvider: AIProviderUsage? {
         guard let provider = highlightedProvider else { return nil }
         let minPercent = Defaults[.aiUsageClosedNotchMinPercent]
-        return provider.criticalUsedPercent >= minPercent ? provider : nil
+        if provider.criticalUsedPercent >= minPercent {
+            return provider
+        }
+        return validProviders
+            .filter { $0.criticalUsedPercent >= minPercent }
+            .max(by: { $0.criticalUsedPercent < $1.criticalUsedPercent })
     }
 
     var closedNotchProviders: [AIProviderUsage] {
         guard closedNotchProvider != nil else { return [] }
         return validProviders
+    }
+
+    /// Up to two distinct provider kinds for the closed-notch wings (e.g. Claude on left, Antigravity on right).
+    var closedNotchWingProviders: [AIProviderUsage] {
+        let valid = validProviders
+        guard !valid.isEmpty else { return [] }
+        let minPercent = Defaults[.aiUsageClosedNotchMinPercent]
+        guard valid.contains(where: { $0.criticalUsedPercent >= minPercent }) else { return [] }
+
+        let pinned = Defaults[.aiUsagePinnedProvider]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+
+        // Pick one representative per provider kind: prefer the specifically pinned account if it matches,
+        // otherwise the highest-usage account of that kind.
+        var byKind: [AIProviderKind: AIProviderUsage] = [:]
+        for item in valid {
+            let isPinnedMatch = !pinned.isEmpty
+                && (item.id.lowercased() == pinned || item.kind.canonicalID == pinned)
+            if let existing = byKind[item.kind] {
+                let existingPinned = !pinned.isEmpty
+                    && (existing.id.lowercased() == pinned || existing.kind.canonicalID == pinned)
+                if isPinnedMatch && !existingPinned {
+                    byKind[item.kind] = item
+                } else if isPinnedMatch == existingPinned && item.criticalUsedPercent > existing.criticalUsedPercent {
+                    byKind[item.kind] = item
+                }
+            } else {
+                byKind[item.kind] = item
+            }
+        }
+
+        let candidates = Array(byKind.values)
+        guard candidates.count > 2 else {
+            return candidates.sorted { $0.kind.sortOrder < $1.kind.sortOrder }
+        }
+
+        // If 3+ distinct provider kinds exist, keep pinned (if any) + highest usage, then order by kind.sortOrder
+        // so left/right sides stay visually consistent.
+        var chosen: [AIProviderUsage] = []
+        if !pinned.isEmpty,
+           let pinnedRep = candidates.first(where: { $0.id.lowercased() == pinned || $0.kind.canonicalID == pinned }) {
+            chosen.append(pinnedRep)
+        }
+        let remaining = candidates
+            .filter { cand in !chosen.contains(where: { $0.kind == cand.kind }) }
+            .sorted { lhs, rhs in
+                if lhs.criticalUsedPercent != rhs.criticalUsedPercent {
+                    return lhs.criticalUsedPercent > rhs.criticalUsedPercent
+                }
+                return lhs.kind.sortOrder < rhs.kind.sortOrder
+            }
+        chosen.append(contentsOf: remaining.prefix(max(0, 2 - chosen.count)))
+        return chosen.sorted { $0.kind.sortOrder < $1.kind.sortOrder }
     }
 
     private static func detectCodexBarAppInstalled() -> Bool {
