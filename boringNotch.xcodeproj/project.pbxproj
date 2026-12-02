@@ -149,6 +149,7 @@
 		A10000062F00000100AA0001 /* AIProviderLogoView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000052F00000100AA0001 /* AIProviderLogoView.swift */; };
 		A10000082F00000100AA0001 /* AIUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000072F00000100AA0001 /* AIUsageView.swift */; };
 		A100000B2F00000100AA0001 /* UpstreamUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */; };
+		A100000F2F00000100AA0001 /* ForkUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000E2F00000100AA0001 /* ForkUpdateManager.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -321,6 +322,7 @@
 		A10000052F00000100AA0001 /* AIProviderLogoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIProviderLogoView.swift; sourceTree = "<group>"; };
 		A10000072F00000100AA0001 /* AIUsageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageView.swift; sourceTree = "<group>"; };
 		A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpstreamUpdateManager.swift; sourceTree = "<group>"; };
+		A100000E2F00000100AA0001 /* ForkUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForkUpdateManager.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -534,6 +536,7 @@
 				A10000032F00000100AA0001 /* AIUsageManager.swift */,
 				A100000C2F00000100AA0001 /* CLIProxyUsageService.swift */,
 				A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */,
+				A100000E2F00000100AA0001 /* ForkUpdateManager.swift */,
 			);
 			path = managers;
 			sourceTree = "<group>";
@@ -1027,6 +1030,7 @@
 				A10000062F00000100AA0001 /* AIProviderLogoView.swift in Sources */,
 				A10000082F00000100AA0001 /* AIUsageView.swift in Sources */,
 				A100000B2F00000100AA0001 /* UpstreamUpdateManager.swift in Sources */,
+				A100000F2F00000100AA0001 /* ForkUpdateManager.swift in Sources */,
 				B10348D92C74E56000475897 /* ConditionalModifier.swift in Sources */,
 				118D1FD12E98FF5F00A2FF63 /* SharingStateManager.swift in Sources */,
 				14D570C22C5EAFBF0011E668 /* EmptyState.swift in Sources */,

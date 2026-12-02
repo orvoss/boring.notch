@@ -21,11 +21,16 @@ struct DynamicNotchApp: App {
     let updaterController: SPUStandardUpdaterController
 
     init() {
+        // Keep upstream Sparkle inactive so it does not overwrite this fork;
+        // ForkUpdateManager handles in-app updates from orvoss/boring.notch releases.
         updaterController = SPUStandardUpdaterController(
-            startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+            startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
 
         // Initialize the settings window controller with the updater controller
         SettingsWindowController.shared.setUpdaterController(updaterController)
+
+        // Start fork update monitoring
+        _ = ForkUpdateManager.shared
     }
 
     var body: some Scene {
@@ -36,7 +41,7 @@ struct DynamicNotchApp: App {
                 }
             }
             .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
-            CheckForUpdatesView(updater: updaterController.updater)
+            CheckForUpdatesView(updater: updaterController.updater, openSettingsOnAction: true)
             Divider()
             Button("Restart Boring Notch") {
                 ApplicationRelauncher.restart()

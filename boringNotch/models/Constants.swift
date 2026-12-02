@@ -213,7 +213,8 @@ extension Defaults.Keys {
     static let cliProxyBaseURL = Key<String>("cliProxyBaseURL", default: "https://cliproxy.tail20ea33.ts.net")
     static let cliProxyManagementKey = Key<String>("cliProxyManagementKey", default: "")
 
-    // MARK: Upstream Updates
+    // MARK: Fork & Upstream Updates
+    static let enableForkAutoUpdates = Key<Bool>("enableForkAutoUpdates", default: true)
     static let enableUpstreamUpdateCheck = Key<Bool>("enableUpstreamUpdateCheck", default: true)
 
     static let didClearLegacyURLCacheV1 = Key<Bool>("didClearLegacyURLCache_v1", default: false)

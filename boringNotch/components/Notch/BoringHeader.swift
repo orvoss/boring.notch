@@ -13,8 +13,10 @@ struct BoringHeader: View {
     @ObservedObject var batteryModel = BatteryStatusViewModel.shared
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     @ObservedObject var upstreamManager = UpstreamUpdateManager.shared
+    @ObservedObject var forkUpdater = ForkUpdateManager.shared
     @StateObject var tvm = ShelfStateViewModel.shared
     @State private var showUpstreamPopover = false
+    @State private var showForkUpdatePopover = false
     @State private var copiedMergePrompt = false
     var body: some View {
         HStack(spacing: 0) {
@@ -60,6 +62,120 @@ struct BoringHeader: View {
                                     }
                             }
                             .buttonStyle(PlainButtonStyle())
+                        }
+                        if forkUpdater.hasUpdate || forkUpdater.isBusy {
+                            Button(action: {
+                                showForkUpdatePopover.toggle()
+                            }) {
+                                HStack(spacing: 3) {
+                                    if forkUpdater.isBusy {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.75)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle.fill")
+                                            .font(.system(size: 10, weight: .bold))
+                                    }
+                                    Text(forkUpdater.isDownloading
+                                         ? "\(Int((forkUpdater.downloadProgress * 100).rounded()))%"
+                                         : (forkUpdater.isInstalling ? "…" : "Update"))
+                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                }
+                                .foregroundStyle(Color(red: 0.45, green: 0.85, blue: 0.62))
+                                .padding(.horizontal, 7)
+                                .frame(height: 24)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.45, green: 0.85, blue: 0.62).opacity(0.16))
+                                        .overlay(
+                                            Capsule()
+                                                .stroke(Color(red: 0.45, green: 0.85, blue: 0.62).opacity(0.45), lineWidth: 1)
+                                        )
+                                )
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                            .help("New build available from orvoss/boring.notch")
+                            .popover(isPresented: $showForkUpdatePopover, arrowEdge: .bottom) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text("UPDATE AVAILABLE")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(Color(red: 0.45, green: 0.85, blue: 0.62))
+                                        Spacer()
+                                        if let release = forkUpdater.latestRelease {
+                                            Text(release.shortSha)
+                                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+
+                                    if let release = forkUpdater.latestRelease {
+                                        Text(release.title)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .lineLimit(2)
+
+                                        ForEach(Array(release.noteLines.prefix(3).enumerated()), id: \.offset) { _, line in
+                                            Text(line)
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+
+                                    if forkUpdater.isDownloading {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            ProgressView(value: forkUpdater.downloadProgress)
+                                                .progressViewStyle(.linear)
+                                            Text("Downloading \(Int((forkUpdater.downloadProgress * 100).rounded()))%…")
+                                                .font(.system(size: 10, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else if forkUpdater.isInstalling {
+                                        HStack(spacing: 6) {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                            Text("Verifying & relaunching…")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    } else if let err = forkUpdater.errorMessage {
+                                        Text(err)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(.red)
+                                            .lineLimit(3)
+                                    }
+
+                                    Divider()
+
+                                    HStack(spacing: 8) {
+                                        if forkUpdater.isDownloading {
+                                            Button("Cancel") {
+                                                forkUpdater.cancelUpdate()
+                                            }
+                                            .controlSize(.small)
+                                        } else {
+                                            Button("Update & Relaunch") {
+                                                forkUpdater.downloadAndInstallUpdate()
+                                            }
+                                            .buttonStyle(.borderedProminent)
+                                            .controlSize(.small)
+                                            .disabled(forkUpdater.isInstalling)
+                                        }
+
+                                        Spacer()
+
+                                        Button("View Build") {
+                                            forkUpdater.openLatestRunInBrowser()
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                                .padding(10)
+                                .frame(width: 280)
+                            }
+                            .onChange(of: showForkUpdatePopover) { _, isPresented in
+                                vm.isBatteryPopoverActive = isPresented || showUpstreamPopover
+                            }
                         }
                         if Defaults[.enableUpstreamUpdateCheck] && upstreamManager.hasUpdates {
                             Button(action: {
@@ -132,7 +248,7 @@ struct BoringHeader: View {
                                 .frame(width: 280)
                             }
                             .onChange(of: showUpstreamPopover) { _, isPresented in
-                                vm.isBatteryPopoverActive = isPresented
+                                vm.isBatteryPopoverActive = isPresented || showForkUpdatePopover
                             }
                         }
                         if Defaults[.settingsIconInNotch] {
