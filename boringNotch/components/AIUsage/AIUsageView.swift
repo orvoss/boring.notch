@@ -660,14 +660,17 @@ struct AIUsageClosedNotchView: View {
         return tag
     }
 
-    // MARK: - Compact Wings (Flush Beside Notch, ~259pt Matching Music Live Activity)
+    // MARK: - Compact Wings (Flush Beside Notch, Tighter Than Music Live Activity)
 
     @ViewBuilder
     private var wingsView: some View {
         let wingProviders = manager.closedNotchWingProviders
-        let wingWidth: CGFloat = 26
+        let wingWidth: CGFloat = 19
         let sideHeight = max(20, vm.effectiveClosedNotchHeight - 4)
-        let logoSize = min(11, max(9, vm.effectiveClosedNotchHeight * 0.34))
+        let logoSize = min(10, max(8.5, vm.effectiveClosedNotchHeight * 0.30))
+        // closedNotchSize.width is hardware aux-area gap + 4pt; subtracting 4pt aligns the
+        // wing inner edges flush with the physical notch boundary (matching BoringFaceAnimation).
+        let centerSpacerWidth = max(0, vm.closedNotchSize.width - 4)
 
         if wingProviders.count >= 2 {
             let leftProvider = wingProviders[0]
@@ -677,11 +680,9 @@ struct AIUsageClosedNotchView: View {
                 stackedProviderWing(provider: leftProvider, logoSize: logoSize)
                     .frame(width: wingWidth, height: sideHeight, alignment: .center)
 
-                // Physical camera notch cutout spacer (closedNotchSize.width is hardware + 4pt;
-                // +2pt gives ~5pt visual clearance on each side while matching Music Live Activity width)
                 Rectangle()
                     .fill(.black)
-                    .frame(width: vm.closedNotchSize.width + 2)
+                    .frame(width: centerSpacerWidth)
 
                 stackedProviderWing(provider: rightProvider, logoSize: logoSize)
                     .frame(width: wingWidth, height: sideHeight, alignment: .center)
@@ -692,39 +693,40 @@ struct AIUsageClosedNotchView: View {
             let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
 
             HStack(spacing: 0) {
-                // Single-provider left wing: logo over compact 5-segment bar
-                VStack(spacing: 2.5) {
-                    AIProviderLogoView(kind: provider.kind, size: min(12, max(10, logoSize + 1)))
+                // Single-provider left wing: logo over compact 4-segment bar
+                VStack(spacing: 2) {
+                    AIProviderLogoView(kind: provider.kind, size: min(10.5, max(9, logoSize + 1)))
 
                     OmarchyBarMeter(
                         fraction: displayPercent / 100.0,
                         fillColor: color,
-                        height: 3.5,
-                        segments: 5,
+                        height: 3,
+                        segments: 4,
                         segmentSpacing: 1,
                         cornerRadius: 1
                     )
-                    .frame(width: 22)
+                    .frame(width: 17)
                 }
                 .frame(width: wingWidth, height: sideHeight, alignment: .center)
 
                 Rectangle()
                     .fill(.black)
-                    .frame(width: vm.closedNotchSize.width + 2)
+                    .frame(width: centerSpacerWidth)
 
                 // Single-provider right wing: percentage over window tag
                 VStack(spacing: 0.5) {
                     Text("\(Int(displayPercent.rounded()))%")
-                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(color)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                        .minimumScaleFactor(0.75)
 
                     if let tag = window.windowTag {
                         Text(shortWindowLabel(window, fallback: tag))
-                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.5))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     }
                 }
                 .frame(width: wingWidth, height: sideHeight, alignment: .center)
@@ -739,14 +741,14 @@ struct AIUsageClosedNotchView: View {
             let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
             let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
 
-            VStack(spacing: 1.5) {
+            VStack(spacing: 1) {
                 AIProviderLogoView(kind: provider.kind, size: logoSize)
 
                 Text("\(Int(displayPercent.rounded()))%")
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(color)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
             }
         }
     }

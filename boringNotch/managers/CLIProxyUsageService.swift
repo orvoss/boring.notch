@@ -429,7 +429,7 @@ enum CLIProxyUsageService {
                         windowMinutes: 300,
                         resetsAt: resetDate,
                         resetDescription: nil,
-                        customTag: "5H"
+                        customTag: "5h"
                     )
                 } else if isWeekly {
                     weeklyWindow = AIUsageWindow(
@@ -437,7 +437,7 @@ enum CLIProxyUsageService {
                         windowMinutes: 10080,
                         resetsAt: resetDate,
                         resetDescription: nil,
-                        customTag: "W"
+                        customTag: "7d"
                     )
                 }
             }
@@ -497,7 +497,7 @@ enum CLIProxyUsageService {
                         windowMinutes: isWeekly ? 10080 : 300,
                         resetsAt: pool.resetAt,
                         resetDescription: nil,
-                        customTag: isWeekly ? "W" : "5H"
+                        customTag: isWeekly ? "7d" : "5h"
                     )
                     if isWeekly {
                         weeklyWindow = window
