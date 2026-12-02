@@ -427,7 +427,7 @@ private struct OmarchyProviderUsageRow: View {
             Text(tag)
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(.white.opacity(0.65))
-                .frame(width: 46, alignment: .leading)
+                .frame(width: 28, alignment: .leading)
                 .lineLimit(1)
 
             OmarchyBarMeter(

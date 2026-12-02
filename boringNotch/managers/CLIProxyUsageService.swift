@@ -314,7 +314,13 @@ enum CLIProxyUsageService {
         )
     }
 
-    // MARK: - Antigravity Usage (Gemini + Claude/GPT Pools)
+    // MARK: - Antigravity Usage (Gemini 5H + Weekly)
+
+    private nonisolated static let antigravityQuotaSummaryEndpoints = [
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+        "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary",
+        "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+    ]
 
     private nonisolated static func fetchAntigravityUsage(
         file: AuthFileEntry,
@@ -325,108 +331,185 @@ enum CLIProxyUsageService {
         let accountEmail = file.resolvedEmail
         let itemID = "cliproxy-antigravity-\((accountEmail ?? authIndex).lowercased())"
 
-        let proxyPayload = ProxyAPICallRequest(
-            authIndex: authIndex,
-            method: "POST",
-            url: "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
-            header: [
-                "Authorization": "Bearer $TOKEN$",
-                "Content-Type": "application/json",
-                "User-Agent": "antigravity/1.11.5 darwin/arm64"
-            ],
-            data: "{}"
-        )
+        let summaryHeaders: [String: String] = [
+            "Authorization": "Bearer $TOKEN$",
+            "Content-Type": "application/json",
+            "User-Agent": "antigravity/hub/2.23.0 darwin/arm64"
+        ]
 
-        guard let response = await proxyAPICall(baseURL: baseURL, managementKey: managementKey, payload: proxyPayload),
-              response.statusCode == 200,
-              let bodyString = response.body,
-              let bodyData = bodyString.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(AntigravityModelsResponse.self, from: bodyData),
-              let models = decoded.models else {
-            return AIProviderUsage(
-                id: itemID,
-                kind: .antigravity,
-                primary: nil,
-                secondary: nil,
-                tertiary: nil,
-                cost: nil,
-                planLabel: nil,
-                accountEmail: accountEmail,
-                errorMessage: "Quota unavailable",
-                source: "cliproxy"
+        var projectID = file.projectId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if projectID == nil || projectID?.isEmpty == true {
+            let loadPayload = ProxyAPICallRequest(
+                authIndex: authIndex,
+                method: "POST",
+                url: "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+                header: summaryHeaders,
+                data: "{\"metadata\":{\"ideType\":\"ANTIGRAVITY\"}}"
             )
-        }
-
-        var worstGemini: (remaining: Double, resetAt: Date?)?
-        var worstClaude: (remaining: Double, resetAt: Date?)?
-
-        func updateWorst(
-            _ current: inout (remaining: Double, resetAt: Date?)?,
-            remaining: Double,
-            resetDate: Date?
-        ) {
-            guard let existing = current else {
-                current = (remaining, resetDate)
-                return
-            }
-            if remaining < existing.remaining {
-                current = (remaining, resetDate)
-            } else if remaining == existing.remaining, existing.resetAt == nil, resetDate != nil {
-                current = (remaining, resetDate)
+            if let loadRes = await proxyAPICall(baseURL: baseURL, managementKey: managementKey, payload: loadPayload),
+               loadRes.statusCode == 200,
+               let bodyData = loadRes.body?.data(using: .utf8),
+               let loadDecoded = try? JSONDecoder().decode(AntigravityLoadCodeAssistResponse.self, from: bodyData),
+               let resolvedProject = loadDecoded.cloudaicompanionProject?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !resolvedProject.isEmpty {
+                projectID = resolvedProject
             }
         }
 
-        for (modelName, entry) in models {
-            let lower = modelName.lowercased()
-            // Skip preview tab models which lack meaningful quota buckets
-            if lower.hasPrefix("tab_") { continue }
-            guard let qi = entry.quotaInfo else { continue }
-
-            let resetDate = qi.resetTime.flatMap { str -> Date? in
-                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-                return trimmed.isEmpty ? nil : AIUsageWindow.parseISO8601(trimmed)
-            }
-            // Google proto3 JSON omits remainingFraction when 0.0 (100% used) and may omit resetTime when untouched.
-            guard qi.remainingFraction != nil || resetDate != nil else { continue }
-            let remaining = min(max(qi.remainingFraction ?? 0.0, 0.0), 1.0)
-
-            let isGemini = lower.hasPrefix("gemini") || entry.modelProvider == "MODEL_PROVIDER_GOOGLE"
-            let isClaudeOrGPT = lower.hasPrefix("claude")
-                || lower.hasPrefix("gpt")
-                || entry.modelProvider == "MODEL_PROVIDER_ANTHROPIC"
-                || entry.modelProvider == "MODEL_PROVIDER_OPENAI"
-
-            if isGemini {
-                updateWorst(&worstGemini, remaining: remaining, resetDate: resetDate)
-            } else if isClaudeOrGPT {
-                updateWorst(&worstClaude, remaining: remaining, resetDate: resetDate)
-            }
+        let summaryBody: String
+        if let projectID, !projectID.isEmpty,
+           let encoded = try? JSONSerialization.data(withJSONObject: ["project": projectID]),
+           let json = String(data: encoded, encoding: .utf8) {
+            summaryBody = json
+        } else {
+            summaryBody = "{}"
         }
 
-        let now = Date()
-        func buildWindow(pool: (remaining: Double, resetAt: Date?)?, poolSuffix: String) -> AIUsageWindow? {
-            guard let pool else { return nil }
-            let usedPercent = min(max((1.0 - pool.remaining) * 100.0, 0), 100)
-            let isWeekly: Bool = {
-                guard let resetAt = pool.resetAt else { return false }
-                return resetAt.timeIntervalSince(now) > 12 * 3600
-            }()
-            let windowMinutes = isWeekly ? 10080 : 300
-            let durationTag = isWeekly ? "7d" : "5h"
-            return AIUsageWindow(
-                usedPercent: usedPercent,
-                windowMinutes: windowMinutes,
-                resetsAt: pool.resetAt,
-                resetDescription: nil,
-                customTag: "\(durationTag) \(poolSuffix)"
+        var fiveHourWindow: AIUsageWindow?
+        var weeklyWindow: AIUsageWindow?
+        var gotSummaryResponse = false
+
+        for endpoint in antigravityQuotaSummaryEndpoints {
+            let proxyPayload = ProxyAPICallRequest(
+                authIndex: authIndex,
+                method: "POST",
+                url: endpoint,
+                header: summaryHeaders,
+                data: summaryBody
             )
+
+            guard let response = await proxyAPICall(baseURL: baseURL, managementKey: managementKey, payload: proxyPayload),
+                  response.statusCode == 200,
+                  let bodyString = response.body,
+                  let bodyData = bodyString.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(AntigravityQuotaSummaryResponse.self, from: bodyData),
+                  let groups = decoded.groups, !groups.isEmpty else {
+                continue
+            }
+
+            gotSummaryResponse = true
+
+            // Only show the Gemini Models group — intentionally skip Claude/GPT (3p) quota bars.
+            let geminiGroup = groups.first { group in
+                let name = (group.displayName ?? "").lowercased()
+                if name.contains("gemini") { return true }
+                return (group.buckets ?? []).contains { ($0.bucketId ?? "").lowercased().hasPrefix("gemini") }
+            }
+
+            for bucket in geminiGroup?.buckets ?? [] {
+                let resetDate = bucket.resetTime.flatMap { str -> Date? in
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? nil : AIUsageWindow.parseISO8601(trimmed)
+                }
+                // Google proto3 JSON omits remainingFraction when 0.0 (100% used) and may omit resetTime when untouched.
+                guard bucket.remainingFraction != nil || resetDate != nil else { continue }
+                let remaining = min(max(bucket.remainingFraction ?? 0.0, 0.0), 1.0)
+                let usedPercent = min(max((1.0 - remaining) * 100.0, 0), 100)
+
+                let windowKey = (bucket.window ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let bucketKey = (bucket.bucketId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let displayKey = (bucket.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+                let isFiveHour = windowKey == "5h"
+                    || windowKey == "five-hour"
+                    || windowKey == "five_hour"
+                    || bucketKey.contains("5h")
+                    || displayKey.contains("five hour")
+                    || displayKey.contains("5 hour")
+                    || displayKey.contains("5-hour")
+
+                let isWeekly = windowKey == "weekly"
+                    || windowKey == "week"
+                    || bucketKey.contains("weekly")
+                    || displayKey.contains("weekly")
+
+                if isFiveHour {
+                    fiveHourWindow = AIUsageWindow(
+                        usedPercent: usedPercent,
+                        windowMinutes: 300,
+                        resetsAt: resetDate,
+                        resetDescription: nil,
+                        customTag: "5H"
+                    )
+                } else if isWeekly {
+                    weeklyWindow = AIUsageWindow(
+                        usedPercent: usedPercent,
+                        windowMinutes: 10080,
+                        resetsAt: resetDate,
+                        resetDescription: nil,
+                        customTag: "W"
+                    )
+                }
+            }
+
+            if fiveHourWindow != nil || weeklyWindow != nil {
+                break
+            }
         }
 
-        let geminiWindow = buildWindow(pool: worstGemini, poolSuffix: "GEM")
-        let claudeWindow = buildWindow(pool: worstClaude, poolSuffix: "CLD")
+        // Fallback to fetchAvailableModels (Gemini-only) if retrieveUserQuotaSummary failed
+        if !gotSummaryResponse {
+            let fallbackPayload = ProxyAPICallRequest(
+                authIndex: authIndex,
+                method: "POST",
+                url: "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+                header: [
+                    "Authorization": "Bearer $TOKEN$",
+                    "Content-Type": "application/json",
+                    "User-Agent": "antigravity/1.11.5 darwin/arm64"
+                ],
+                data: "{}"
+            )
 
-        let primary = geminiWindow ?? claudeWindow
-        let secondary = geminiWindow != nil ? claudeWindow : nil
+            if let response = await proxyAPICall(baseURL: baseURL, managementKey: managementKey, payload: fallbackPayload),
+               response.statusCode == 200,
+               let bodyString = response.body,
+               let bodyData = bodyString.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(AntigravityModelsResponse.self, from: bodyData),
+               let models = decoded.models {
+                var worstGemini: (remaining: Double, resetAt: Date?)?
+                for (modelName, entry) in models {
+                    let lower = modelName.lowercased()
+                    if lower.hasPrefix("tab_") { continue }
+                    let isGemini = lower.hasPrefix("gemini") || entry.modelProvider == "MODEL_PROVIDER_GOOGLE"
+                    guard isGemini, let qi = entry.quotaInfo else { continue }
+
+                    let resetDate = qi.resetTime.flatMap { str -> Date? in
+                        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return trimmed.isEmpty ? nil : AIUsageWindow.parseISO8601(trimmed)
+                    }
+                    guard qi.remainingFraction != nil || resetDate != nil else { continue }
+                    let remaining = min(max(qi.remainingFraction ?? 0.0, 0.0), 1.0)
+                    if let existing = worstGemini {
+                        if remaining < existing.remaining || (remaining == existing.remaining && existing.resetAt == nil && resetDate != nil) {
+                            worstGemini = (remaining, resetDate)
+                        }
+                    } else {
+                        worstGemini = (remaining, resetDate)
+                    }
+                }
+
+                if let pool = worstGemini {
+                    let usedPercent = min(max((1.0 - pool.remaining) * 100.0, 0), 100)
+                    let isWeekly = pool.resetAt.map { $0.timeIntervalSinceNow > 12 * 3600 } ?? false
+                    let window = AIUsageWindow(
+                        usedPercent: usedPercent,
+                        windowMinutes: isWeekly ? 10080 : 300,
+                        resetsAt: pool.resetAt,
+                        resetDescription: nil,
+                        customTag: isWeekly ? "W" : "5H"
+                    )
+                    if isWeekly {
+                        weeklyWindow = window
+                    } else {
+                        fiveHourWindow = window
+                    }
+                }
+            }
+        }
+
+        let primary = fiveHourWindow ?? weeklyWindow
+        let secondary = fiveHourWindow != nil ? weeklyWindow : nil
 
         return AIProviderUsage(
             id: itemID,
@@ -437,7 +520,7 @@ enum CLIProxyUsageService {
             cost: nil,
             planLabel: nil,
             accountEmail: accountEmail,
-            errorMessage: primary == nil ? "No quota buckets" : nil,
+            errorMessage: primary == nil ? (gotSummaryResponse ? "No quota buckets" : "Quota unavailable") : nil,
             source: "cliproxy"
         )
     }
@@ -457,6 +540,7 @@ enum CLIProxyUsageService {
         let account: String?
         let label: String?
         let authIndex: String?
+        let projectId: String?
         let status: String?
         let statusMessage: String?
         let disabled: Bool?
@@ -466,6 +550,7 @@ enum CLIProxyUsageService {
         enum CodingKeys: String, CodingKey {
             case id, name, provider, type, email, account, label, status, disabled, unavailable
             case authIndex = "auth_index"
+            case projectId = "project_id"
             case statusMessage = "status_message"
             case modelQuotas = "model_quotas"
         }
@@ -543,6 +628,51 @@ enum CLIProxyUsageService {
                 utilization = nil
             }
             resetsAt = try? c.decode(String.self, forKey: .resetsAt)
+        }
+    }
+
+    private struct AntigravityLoadCodeAssistResponse: Decodable, Sendable {
+        let cloudaicompanionProject: String?
+    }
+
+    private struct AntigravityQuotaSummaryResponse: Decodable, Sendable {
+        let groups: [AntigravityQuotaGroup]?
+    }
+
+    private struct AntigravityQuotaGroup: Decodable, Sendable {
+        let displayName: String?
+        let description: String?
+        let buckets: [AntigravityQuotaBucket]?
+    }
+
+    private struct AntigravityQuotaBucket: Decodable, Sendable {
+        let bucketId: String?
+        let displayName: String?
+        let window: String?
+        let resetTime: String?
+        let remainingFraction: Double?
+
+        enum CodingKeys: String, CodingKey {
+            case bucketId
+            case displayName
+            case window
+            case resetTime
+            case remainingFraction
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            bucketId = try? c.decode(String.self, forKey: .bucketId)
+            displayName = try? c.decode(String.self, forKey: .displayName)
+            window = try? c.decode(String.self, forKey: .window)
+            resetTime = try? c.decode(String.self, forKey: .resetTime)
+            if let d = try? c.decode(Double.self, forKey: .remainingFraction) {
+                remainingFraction = d
+            } else if let i = try? c.decode(Int.self, forKey: .remainingFraction) {
+                remainingFraction = Double(i)
+            } else {
+                remainingFraction = nil
+            }
         }
     }
 
