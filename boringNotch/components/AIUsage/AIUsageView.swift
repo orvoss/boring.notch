@@ -665,12 +665,12 @@ struct AIUsageClosedNotchView: View {
     @ViewBuilder
     private var wingsView: some View {
         let wingProviders = manager.closedNotchWingProviders
-        let wingWidth: CGFloat = 19
+        let wingWidth: CGFloat = 21
         let sideHeight = max(20, vm.effectiveClosedNotchHeight - 4)
         let logoSize = min(10, max(8.5, vm.effectiveClosedNotchHeight * 0.30))
-        // closedNotchSize.width is hardware aux-area gap + 4pt; subtracting 4pt aligns the
-        // wing inner edges flush with the physical notch boundary (matching BoringFaceAnimation).
-        let centerSpacerWidth = max(0, vm.closedNotchSize.width - 4)
+        // closedNotchSize.width is hardware aux-area gap + 4pt, giving ~2pt inner buffer
+        // per side beside the physical notch while keeping overall width compact.
+        let centerSpacerWidth = max(0, vm.closedNotchSize.width)
 
         if wingProviders.count >= 2 {
             let leftProvider = wingProviders[0]
@@ -705,7 +705,7 @@ struct AIUsageClosedNotchView: View {
                         segmentSpacing: 1,
                         cornerRadius: 1
                     )
-                    .frame(width: 17)
+                    .frame(width: 19)
                 }
                 .frame(width: wingWidth, height: sideHeight, alignment: .center)
 
@@ -741,7 +741,7 @@ struct AIUsageClosedNotchView: View {
             let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
             let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
 
-            VStack(spacing: 1) {
+            VStack(spacing: 0.5) {
                 AIProviderLogoView(kind: provider.kind, size: logoSize)
 
                 Text("\(Int(displayPercent.rounded()))%")
@@ -750,6 +750,7 @@ struct AIUsageClosedNotchView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
+            .offset(y: 0.5)
         }
     }
 }

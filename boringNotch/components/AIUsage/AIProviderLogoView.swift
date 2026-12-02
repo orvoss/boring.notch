@@ -69,12 +69,12 @@ private struct ClaudeStarburstShape: Shape {
         var path = Path()
         let center = CGPoint(x: rect.midX, y: rect.midY)
         let outerR = min(rect.width, rect.height) * 0.48
-        let innerR = outerR * 0.24
+        let innerR = outerR * 0.30
         let rayCount = 8
 
         for i in 0..<rayCount {
             let angle = (Double(i) / Double(rayCount)) * .pi * 2.0 - .pi / 2.0
-            let halfSpread = 0.16
+            let halfSpread = 0.22
             let tip = CGPoint(
                 x: center.x + CGFloat(cos(angle)) * outerR,
                 y: center.y + CGFloat(sin(angle)) * outerR
@@ -94,7 +94,7 @@ private struct ClaudeStarburstShape: Shape {
             path.closeSubpath()
         }
 
-        let coreR = outerR * 0.22
+        let coreR = outerR * 0.28
         path.addEllipse(in: CGRect(x: center.x - coreR, y: center.y - coreR, width: coreR * 2, height: coreR * 2))
         return path
     }
