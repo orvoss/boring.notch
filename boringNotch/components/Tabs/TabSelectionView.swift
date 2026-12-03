@@ -17,8 +17,11 @@ struct TabModel: Identifiable {
 
 struct TabSelectionView: View {
     @ObservedObject var coordinator = BoringViewCoordinator.shared
+    @ObservedObject var omniaManager = OmniaManager.shared
     @Default(.boringShelf) var boringShelf
     @Default(.enableAIUsage) var enableAIUsage
+    @Default(.enableOmnia) var enableOmnia
+    @Default(.enableProtonPass) var enableProtonPass
     @Namespace var animation
 
     private var visibleTabs: [TabModel] {
@@ -29,13 +32,28 @@ struct TabSelectionView: View {
         if enableAIUsage {
             result.append(TabModel(id: .aiUsage, label: "AI", icon: "chart.bar.fill", view: .aiUsage))
         }
+        if enableOmnia {
+            result.append(TabModel(id: .omnia, label: "omnia", icon: "", view: .omnia))
+        }
+        if enableProtonPass {
+            result.append(TabModel(id: .protonPass, label: "Pass", icon: "key.fill", view: .protonPass))
+        }
         return result
     }
 
     var body: some View {
+        let tabs = visibleTabs
+        let isCompact = tabs.count >= 4
         HStack(spacing: 0) {
-            ForEach(visibleTabs) { tab in
-                    TabButton(label: tab.label, icon: tab.icon, selected: coordinator.currentView == tab.view) {
+            ForEach(tabs) { tab in
+                    TabButton(
+                        label: tab.label,
+                        icon: tab.icon,
+                        selected: coordinator.currentView == tab.view,
+                        isOmniaLogo: tab.view == .omnia,
+                        badgeCount: tab.view == .omnia ? omniaManager.totalUnreadCount : 0,
+                        compactPadding: isCompact
+                    ) {
                         withAnimation(.smooth) {
                             coordinator.currentView = tab.view
                         }

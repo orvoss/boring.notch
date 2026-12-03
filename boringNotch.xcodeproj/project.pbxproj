@@ -150,6 +150,20 @@
 		A10000082F00000100AA0001 /* AIUsageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000072F00000100AA0001 /* AIUsageView.swift */; };
 		A100000B2F00000100AA0001 /* UpstreamUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */; };
 		A100000F2F00000100AA0001 /* ForkUpdateManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000E2F00000100AA0001 /* ForkUpdateManager.swift */; };
+		A20000022F00000100AA0001 /* OmniaModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000012F00000100AA0001 /* OmniaModels.swift */; };
+		A20000042F00000100AA0001 /* OmniaKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000032F00000100AA0001 /* OmniaKeychain.swift */; };
+		A20000062F00000100AA0001 /* OmniaVerificationCodes.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000052F00000100AA0001 /* OmniaVerificationCodes.swift */; };
+		A20000082F00000100AA0001 /* OmniaMatrixService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000072F00000100AA0001 /* OmniaMatrixService.swift */; };
+		A200000A2F00000100AA0001 /* OmniaManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000092F00000100AA0001 /* OmniaManager.swift */; };
+		A200000C2F00000100AA0001 /* OmniaNetworkBadgeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000B2F00000100AA0001 /* OmniaNetworkBadgeView.swift */; };
+		A200000E2F00000100AA0001 /* OmniaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000D2F00000100AA0001 /* OmniaView.swift */; };
+		A20000102F00000100AA0001 /* OmniaConversationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000F2F00000100AA0001 /* OmniaConversationView.swift */; };
+		A20000122F00000100AA0001 /* OmniaClosedNotchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000112F00000100AA0001 /* OmniaClosedNotchView.swift */; };
+		A30000022F00000100AA0001 /* ProtonPassModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000012F00000100AA0001 /* ProtonPassModels.swift */; };
+		A30000042F00000100AA0001 /* ProtonPassCLIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000032F00000100AA0001 /* ProtonPassCLIService.swift */; };
+		A30000062F00000100AA0001 /* ProtonPassManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000052F00000100AA0001 /* ProtonPassManager.swift */; };
+		A30000082F00000100AA0001 /* ProtonPassComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000072F00000100AA0001 /* ProtonPassComponents.swift */; };
+		A300000A2F00000100AA0001 /* ProtonPassView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000092F00000100AA0001 /* ProtonPassView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -323,6 +337,20 @@
 		A10000072F00000100AA0001 /* AIUsageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIUsageView.swift; sourceTree = "<group>"; };
 		A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpstreamUpdateManager.swift; sourceTree = "<group>"; };
 		A100000E2F00000100AA0001 /* ForkUpdateManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForkUpdateManager.swift; sourceTree = "<group>"; };
+		A20000012F00000100AA0001 /* OmniaModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaModels.swift; sourceTree = "<group>"; };
+		A20000032F00000100AA0001 /* OmniaKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaKeychain.swift; sourceTree = "<group>"; };
+		A20000052F00000100AA0001 /* OmniaVerificationCodes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaVerificationCodes.swift; sourceTree = "<group>"; };
+		A20000072F00000100AA0001 /* OmniaMatrixService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaMatrixService.swift; sourceTree = "<group>"; };
+		A20000092F00000100AA0001 /* OmniaManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaManager.swift; sourceTree = "<group>"; };
+		A200000B2F00000100AA0001 /* OmniaNetworkBadgeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaNetworkBadgeView.swift; sourceTree = "<group>"; };
+		A200000D2F00000100AA0001 /* OmniaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaView.swift; sourceTree = "<group>"; };
+		A200000F2F00000100AA0001 /* OmniaConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaConversationView.swift; sourceTree = "<group>"; };
+		A20000112F00000100AA0001 /* OmniaClosedNotchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniaClosedNotchView.swift; sourceTree = "<group>"; };
+		A30000012F00000100AA0001 /* ProtonPassModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassModels.swift; sourceTree = "<group>"; };
+		A30000032F00000100AA0001 /* ProtonPassCLIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassCLIService.swift; sourceTree = "<group>"; };
+		A30000052F00000100AA0001 /* ProtonPassManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassManager.swift; sourceTree = "<group>"; };
+		A30000072F00000100AA0001 /* ProtonPassComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassComponents.swift; sourceTree = "<group>"; };
+		A30000092F00000100AA0001 /* ProtonPassView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -503,6 +531,8 @@
 				B141C23B2CA5F50900AC8CC8 /* Onboarding */,
 				B1C448992C97375A001F0858 /* Tips */,
 				A10000092F00000100AA0001 /* AIUsage */,
+				A20000132F00000100AA0001 /* Omnia */,
+				A300000B2F00000100AA0001 /* ProtonPass */,
 				14C08BB72C8DE49E000F8AA0 /* Calendar */,
 				9A987A042C73CA66005CA465 /* Shelf */,
 				149E0B982C737D26006418B1 /* Webcam */,
@@ -537,6 +567,12 @@
 				A100000C2F00000100AA0001 /* CLIProxyUsageService.swift */,
 				A100000A2F00000100AA0001 /* UpstreamUpdateManager.swift */,
 				A100000E2F00000100AA0001 /* ForkUpdateManager.swift */,
+				A20000032F00000100AA0001 /* OmniaKeychain.swift */,
+				A20000052F00000100AA0001 /* OmniaVerificationCodes.swift */,
+				A20000072F00000100AA0001 /* OmniaMatrixService.swift */,
+				A20000092F00000100AA0001 /* OmniaManager.swift */,
+				A30000032F00000100AA0001 /* ProtonPassCLIService.swift */,
+				A30000052F00000100AA0001 /* ProtonPassManager.swift */,
 			);
 			path = managers;
 			sourceTree = "<group>";
@@ -556,6 +592,26 @@
 				A10000072F00000100AA0001 /* AIUsageView.swift */,
 			);
 			path = AIUsage;
+			sourceTree = "<group>";
+		};
+		A20000132F00000100AA0001 /* Omnia */ = {
+			isa = PBXGroup;
+			children = (
+				A200000B2F00000100AA0001 /* OmniaNetworkBadgeView.swift */,
+				A200000D2F00000100AA0001 /* OmniaView.swift */,
+				A200000F2F00000100AA0001 /* OmniaConversationView.swift */,
+				A20000112F00000100AA0001 /* OmniaClosedNotchView.swift */,
+			);
+			path = Omnia;
+			sourceTree = "<group>";
+		};
+		A300000B2F00000100AA0001 /* ProtonPass */ = {
+			isa = PBXGroup;
+			children = (
+				A30000072F00000100AA0001 /* ProtonPassComponents.swift */,
+				A30000092F00000100AA0001 /* ProtonPassView.swift */,
+			);
+			path = ProtonPass;
 			sourceTree = "<group>";
 		};
 		14C08BB72C8DE49E000F8AA0 /* Calendar */ = {
@@ -663,6 +719,8 @@
 				14D570CA2C5F4B2C0011E668 /* BatteryStatusViewModel.swift */,
 				1153BD902D986DB300979FB0 /* PlaybackState.swift */,
 				A10000012F00000100AA0001 /* AIUsageModels.swift */,
+				A20000012F00000100AA0001 /* OmniaModels.swift */,
+				A30000012F00000100AA0001 /* ProtonPassModels.swift */,
 			);
 			path = models;
 			sourceTree = "<group>";
@@ -1031,6 +1089,20 @@
 				A10000082F00000100AA0001 /* AIUsageView.swift in Sources */,
 				A100000B2F00000100AA0001 /* UpstreamUpdateManager.swift in Sources */,
 				A100000F2F00000100AA0001 /* ForkUpdateManager.swift in Sources */,
+				A20000022F00000100AA0001 /* OmniaModels.swift in Sources */,
+				A20000042F00000100AA0001 /* OmniaKeychain.swift in Sources */,
+				A20000062F00000100AA0001 /* OmniaVerificationCodes.swift in Sources */,
+				A20000082F00000100AA0001 /* OmniaMatrixService.swift in Sources */,
+				A200000A2F00000100AA0001 /* OmniaManager.swift in Sources */,
+				A200000C2F00000100AA0001 /* OmniaNetworkBadgeView.swift in Sources */,
+				A200000E2F00000100AA0001 /* OmniaView.swift in Sources */,
+				A20000102F00000100AA0001 /* OmniaConversationView.swift in Sources */,
+				A20000122F00000100AA0001 /* OmniaClosedNotchView.swift in Sources */,
+				A30000022F00000100AA0001 /* ProtonPassModels.swift in Sources */,
+				A30000042F00000100AA0001 /* ProtonPassCLIService.swift in Sources */,
+				A30000062F00000100AA0001 /* ProtonPassManager.swift in Sources */,
+				A30000082F00000100AA0001 /* ProtonPassComponents.swift in Sources */,
+				A300000A2F00000100AA0001 /* ProtonPassView.swift in Sources */,
 				B10348D92C74E56000475897 /* ConditionalModifier.swift in Sources */,
 				118D1FD12E98FF5F00A2FF63 /* SharingStateManager.swift in Sources */,
 				14D570C22C5EAFBF0011E668 /* EmptyState.swift in Sources */,

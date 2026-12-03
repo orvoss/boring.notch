@@ -213,6 +213,13 @@ extension Defaults.Keys {
     static let cliProxyBaseURL = Key<String>("cliProxyBaseURL", default: "https://cliproxy.tail20ea33.ts.net")
     static let cliProxyManagementKey = Key<String>("cliProxyManagementKey", default: "")
 
+    // MARK: Proton Pass
+    static let enableProtonPass = Key<Bool>("enableProtonPass", default: true)
+    static let protonPassCustomCLIPath = Key<String>("protonPassCustomCLIPath", default: "")
+    static let protonPassClipboardClearSeconds = Key<Int>("protonPassClipboardClearSeconds", default: 30)
+    static let protonPassKeepOpenSeconds = Key<Int>("protonPassKeepOpenSeconds", default: 60)
+    static let protonPassRecentItemIDs = Key<[String]>("protonPassRecentItemIDs", default: [])
+
     // MARK: Fork & Upstream Updates
     static let enableForkAutoUpdates = Key<Bool>("enableForkAutoUpdates", default: true)
     static let enableUpstreamUpdateCheck = Key<Bool>("enableUpstreamUpdateCheck", default: true)

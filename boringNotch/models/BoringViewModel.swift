@@ -31,6 +31,20 @@ class BoringViewModel: NSObject, ObservableObject {
     @Published var edgeAutoOpenActive: Bool = false
     @Published var isHoveringCalendar: Bool = false
     @Published var isBatteryPopoverActive: Bool = false
+    @Published private(set) var activeOmniaPopovers: Set<String> = []
+    @Published var isSearchFieldActive: Bool = false
+
+    var isOmniaPopoverActive: Bool {
+        !activeOmniaPopovers.isEmpty
+    }
+
+    func setOmniaPopover(_ id: String, active: Bool) {
+        if active {
+            activeOmniaPopovers.insert(id)
+        } else {
+            activeOmniaPopovers.remove(id)
+        }
+    }
 
     @Published var screenUUID: String?
 
@@ -198,16 +212,21 @@ class BoringViewModel: NSObject, ObservableObject {
     }
 
     func close() {
-        // Do not close while a share picker or sharing service is active
-        if SharingStateManager.shared.preventNotchClose {
+        // Do not close while a share picker or sharing service is active, or while composing an omnia reply
+        if SharingStateManager.shared.preventNotchClose || OmniaManager.shared.isComposingSnapshot {
             return
         }
         self.notchSize = getClosedNotchSize(screenUUID: self.screenUUID)
         self.closedNotchSize = self.notchSize
         self.notchState = .closed
         self.isBatteryPopoverActive = false
+        self.activeOmniaPopovers.removeAll()
+        self.isSearchFieldActive = false
         self.coordinator.sneakPeek.show = false
         self.edgeAutoOpenActive = false
+        Task { @MainActor in
+            ProtonPassManager.shared.handleNotchClosed()
+        }
 
         // Set the current view to shelf if it contains files and the user enables openShelfByDefault
         // Otherwise, if the user has not enabled openLastShelfByDefault, set the view to home

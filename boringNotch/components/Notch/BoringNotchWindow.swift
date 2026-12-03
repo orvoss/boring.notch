@@ -40,8 +40,10 @@ class BoringNotchWindow: NSPanel {
         hasShadow = false
     }
     
+    var allowsKeyInput: Bool = false
+
     override var canBecomeKey: Bool {
-        false
+        allowsKeyInput
     }
     
     override var canBecomeMain: Bool {

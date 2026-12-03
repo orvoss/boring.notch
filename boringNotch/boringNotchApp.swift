@@ -88,6 +88,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             screenUnlockedObserver = nil
         }
         MusicManager.shared.destroy()
+        MainActor.assumeIsolated {
+            OmniaManager.shared.stop()
+        }
         cleanupDragDetectors()
         cleanupWindows()
         XPCHelperClient.shared.stopMonitoringAccessibilityAuthorization()
@@ -96,6 +99,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     @MainActor
     func onScreenLocked(_ notification: Notification) {
         isScreenLocked = true
+        ProtonPassManager.shared.handleScreenLocked()
         if !Defaults[.showOnLockScreen] {
             cleanupWindows()
         } else {
@@ -339,6 +343,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name.omniaKeyInputChanged, object: nil, queue: nil
+        ) { [weak self] notification in
+            let enabled = notification.userInfo?["enabled"] as? Bool ?? false
+            let makeKey = notification.userInfo?["makeKey"] as? Bool ?? false
+            let resignKey = notification.userInfo?["resignKey"] as? Bool ?? false
+            Task { @MainActor in
+                self?.setNotchWindowsAllowKeyInput(enabled, makeKey: makeKey, resignKey: resignKey)
+            }
+        }
+
         // Use closure-based observers for DistributedNotificationCenter and keep tokens for removal
         screenLockedObserver = DistributedNotificationCenter.default().addObserver(
             forName: NSNotification.Name(rawValue: "com.apple.screenIsLocked"),
@@ -398,21 +413,107 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         viewModel.open()
                     }
 
-                    let task = Task { [weak viewModel] in
+                    let task = Task { [weak self, weak viewModel] in
                         do {
                             try await Task.sleep(for: .seconds(3))
                             await MainActor.run {
-                                viewModel?.close()
+                                guard let viewModel else { return }
+                                let shouldPrevent = viewModel.isBatteryPopoverActive
+                                    || viewModel.isOmniaPopoverActive
+                                    || viewModel.isSearchFieldActive
+                                    || SharingStateManager.shared.preventNotchClose
+                                    || OmniaManager.shared.isComposing
+                                    || ProtonPassManager.shared.isKeepingNotchOpen
+                                    || self?.coordinator.currentView == .protonPass
+                                if !shouldPrevent {
+                                    viewModel.close()
+                                }
                             }
                         } catch { }
                     }
                     self.closeNotchTask = task
                 case .open:
                     await MainActor.run {
+                        ProtonPassManager.shared.cancelKeepOpen()
+                        OmniaManager.shared.endComposing()
                         viewModel.close()
                     }
                 }
             }
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .openOmniaNotch) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, Defaults[.enableOmnia] else { return }
+
+                let mouseLocation = NSEvent.mouseLocation
+                var viewModel = self.vm
+
+                if Defaults[.showOnAllDisplays] {
+                    for screen in NSScreen.screens {
+                        if screen.frame.contains(mouseLocation),
+                           let uuid = screen.displayUUID,
+                           let screenViewModel = self.viewModels[uuid] {
+                            viewModel = screenViewModel
+                            break
+                        }
+                    }
+                }
+
+                self.closeNotchTask?.cancel()
+                self.closeNotchTask = nil
+
+                if viewModel.notchState == .open && self.coordinator.currentView == .omnia {
+                    OmniaManager.shared.endComposing()
+                    viewModel.close()
+                } else {
+                    self.coordinator.currentView = .omnia
+                    viewModel.open()
+                    self.setNotchWindowsAllowKeyInput(true, makeKey: false, resignKey: false)
+                }
+            }
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .openProtonPass) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, Defaults[.enableProtonPass] else { return }
+
+                let mouseLocation = NSEvent.mouseLocation
+                var viewModel = self.vm
+
+                if Defaults[.showOnAllDisplays] {
+                    for screen in NSScreen.screens {
+                        if screen.frame.contains(mouseLocation),
+                           let uuid = screen.displayUUID,
+                           let screenViewModel = self.viewModels[uuid] {
+                            viewModel = screenViewModel
+                            break
+                        }
+                    }
+                }
+
+                self.closeNotchTask?.cancel()
+                self.closeNotchTask = nil
+
+                if viewModel.notchState == .open && self.coordinator.currentView == .protonPass {
+                    ProtonPassManager.shared.cancelKeepOpen()
+                    viewModel.close()
+                } else {
+                    let frontApp = NSWorkspace.shared.frontmostApplication
+                    let appName = frontApp?.bundleIdentifier == Bundle.main.bundleIdentifier
+                        ? nil
+                        : frontApp?.localizedName
+                    ProtonPassManager.shared.captureFrontmostApp(appName)
+                    self.coordinator.currentView = .protonPass
+                    viewModel.open()
+                    self.setNotchWindowsAllowKeyInput(true, makeKey: true, resignKey: false)
+                    NotificationCenter.default.post(name: .protonPassFocusSearch, object: nil)
+                }
+            }
+        }
+
+        MainActor.assumeIsolated {
+            OmniaManager.shared.startIfEnabled()
         }
 
         if !Defaults[.showOnAllDisplays] {
@@ -544,6 +645,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     vm.close()
                 }
             }
+        }
+    }
+
+    @MainActor
+    private func setNotchWindowsAllowKeyInput(_ enabled: Bool, makeKey: Bool, resignKey: Bool) {
+        let activeWindows: [NSWindow] = Defaults[.showOnAllDisplays]
+            ? Array(windows.values)
+            : (window.map { [$0] } ?? [])
+        let activeVMs: [BoringViewModel] = Defaults[.showOnAllDisplays]
+            ? Array(viewModels.values)
+            : [vm]
+
+        let keepReadyForInputTab = coordinator.currentView == .omnia
+            && activeVMs.contains(where: { $0.notchState == .open })
+        let effectiveAllowsKey = enabled || keepReadyForInputTab
+
+        for win in activeWindows {
+            if let skyWindow = win as? BoringNotchSkyLightWindow {
+                skyWindow.allowsKeyInput = effectiveAllowsKey
+            } else if let notchWindow = win as? BoringNotchWindow {
+                notchWindow.allowsKeyInput = effectiveAllowsKey
+            }
+            if resignKey && win.isKeyWindow {
+                win.resignKey()
+            }
+        }
+
+        if enabled && makeKey {
+            let mouseLocation = NSEvent.mouseLocation
+            let target = activeWindows.first(where: { $0.screen?.frame.contains(mouseLocation) == true })
+                ?? activeWindows.first
+            target?.makeKey()
         }
     }
 

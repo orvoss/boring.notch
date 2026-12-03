@@ -28,6 +28,8 @@ public enum NotchViews {
     case home
     case shelf
     case aiUsage
+    case omnia
+    case protonPass
 }
 
 enum SettingsEnum {

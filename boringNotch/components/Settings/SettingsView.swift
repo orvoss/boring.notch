@@ -54,6 +54,16 @@ struct SettingsView: View {
                 NavigationLink(value: "AIUsage") {
                     Label("AI Usage", systemImage: "chart.bar.fill")
                 }
+                NavigationLink(value: "omnia") {
+                    Label {
+                        Text("omnia")
+                    } icon: {
+                        OmniaLogoIcon(size: 13, color: OmniaBrand.purple)
+                    }
+                }
+                NavigationLink(value: "ProtonPass") {
+                    Label("Proton Pass", systemImage: "key.fill")
+                }
                 NavigationLink(value: "Shortcuts") {
                     Label("Shortcuts", systemImage: "keyboard")
                 }
@@ -90,6 +100,10 @@ struct SettingsView: View {
                     Shelf()
                 case "AIUsage":
                     AIUsageSettings()
+                case "omnia":
+                    OmniaSettings()
+                case "ProtonPass":
+                    ProtonPassSettings()
                 case "Shortcuts":
                     Shortcuts()
                 case "Extensions":
@@ -1826,6 +1840,10 @@ struct Shortcuts: View {
             }
             Section {
                 KeyboardShortcuts.Recorder("Toggle Notch Open:", name: .toggleNotchOpen)
+                KeyboardShortcuts.Recorder("Open omnia in Notch:", name: .openOmniaNotch)
+                KeyboardShortcuts.Recorder("Open Proton Pass:", name: .openProtonPass)
+            } header: {
+                Text("Notch")
             }
         }
         .accentColor(.effectiveAccent)
@@ -2019,6 +2037,421 @@ struct AIUsageSettings: View {
             }
         }
         .navigationTitle("AI Usage")
+    }
+}
+
+struct OmniaSettings: View {
+    @ObservedObject var manager = OmniaManager.shared
+    @Default(.enableOmnia) var enableOmnia
+    @Default(.omniaHomeserverURL) var homeserverURL
+    @Default(.omniaDefaultFilter) var defaultFilter
+    @Default(.omniaMarkReadOnReply) var markReadOnReply
+    @Default(.omniaMarkReadOnCopyCode) var markReadOnCopyCode
+    @Default(.omniaClosedNotchMode) var closedNotchMode
+    @Default(.omniaSneakPeekEnabled) var sneakPeekEnabled
+    @Default(.omniaHidePreviewText) var hidePreviewText
+    @Default(.omniaShow2FABanner) var show2FABanner
+    @Default(.omniaShowCallAlerts) var showCallAlerts
+
+    @State private var useAccessToken: Bool = false
+    @State private var username: String = ""
+    @State private var password: String = ""
+    @State private var accessToken: String = ""
+    @State private var isAuthenticating: Bool = false
+    @State private var authError: String? = nil
+
+    var body: some View {
+        Form {
+            Section {
+                Defaults.Toggle(key: .enableOmnia) {
+                    Text("Enable omnia Tab")
+                }
+
+                if manager.isSignedIn {
+                    HStack {
+                        Text("Signed-In Account")
+                        Spacer()
+                        Text(manager.signedInUserID ?? "")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Text("Homeserver")
+                        Spacer()
+                        Text(manager.homeserverURL)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    HStack {
+                        Text("Connection Status")
+                        Spacer()
+                        if let error = manager.connectionError {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } else if manager.isSyncing {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(Color.green)
+                                    .frame(width: 7, height: 7)
+                                Text(manager.hasCompletedInitialSync ? "Connected" : "Syncing…")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
+                        } else {
+                            Text("Disconnected")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button("Reconnect") {
+                            manager.reconnect()
+                        }
+                        .disabled(!enableOmnia)
+
+                        if manager.isOmniaAppInstalled {
+                            Button("Open omnia") {
+                                manager.openOmniaApp()
+                            }
+                        }
+
+                        Spacer()
+
+                        Button("Sign out", role: .destructive) {
+                            Task {
+                                await manager.signOut()
+                            }
+                        }
+                    }
+                } else {
+                    TextField("Homeserver URL", text: $homeserverURL, prompt: Text("https://hermes.tail20ea33.ts.net:8448"))
+                        .textFieldStyle(.roundedBorder)
+
+                    Picker("Sign-In Method", selection: $useAccessToken) {
+                        Text("Password").tag(false)
+                        Text("Access Token").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+
+                    if useAccessToken {
+                        SecureField("Access Token", text: $accessToken, prompt: Text("Paste Matrix access token"))
+                            .textFieldStyle(.roundedBorder)
+                        Text("Password sign-in is recommended so boring.notch gets its own Matrix device ID. Reusing a token copied from omnia desktop shares its device queue and can disrupt call alerts, sync pokes, or encrypted messages.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else {
+                        TextField("Username", text: $username, prompt: Text("@user:server or username"))
+                            .textFieldStyle(.roundedBorder)
+                        SecureField("Password", text: $password, prompt: Text("Enter password"))
+                            .textFieldStyle(.roundedBorder)
+                    }
+
+                    if let authError {
+                        Text(authError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    HStack {
+                        Button(useAccessToken ? "Sign in with token" : "Sign in") {
+                            submitAuth()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isAuthenticating || !canSubmitAuth)
+
+                        if isAuthenticating {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            } header: {
+                Text("Account")
+            } footer: {
+                Text("Connect to your omnia homeserver to read and reply to bridged chats directly from the notch.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if !manager.bridgeIssues.isEmpty {
+                Section {
+                    ForEach(manager.bridgeIssues) { issue in
+                        HStack(spacing: 8) {
+                            if let network = issue.omniaNetwork {
+                                OmniaNetworkBadgeView(network: network, size: 16, outlined: false)
+                            } else {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(issue.severity == .error ? .red : .orange)
+                            }
+                            Text(issue.summary)
+                                .font(.subheadline)
+                            Spacer()
+                            Text(issue.severity == .error ? "Error" : "Warning")
+                                .font(.caption)
+                                .foregroundStyle(issue.severity == .error ? .red : .orange)
+                        }
+                    }
+                } header: {
+                    Text("Bridge Health")
+                }
+            }
+
+            Section {
+                Picker("Default Filter", selection: $defaultFilter) {
+                    ForEach(OmniaDefaultFilter.allCases, id: \.self) { filter in
+                        Text(filter.displayName).tag(filter)
+                    }
+                }
+                .disabled(!enableOmnia)
+
+                Defaults.Toggle(key: .omniaMarkReadOnReply) {
+                    Text("Mark Read on Reply")
+                }
+                .disabled(!enableOmnia)
+
+                Defaults.Toggle(key: .omniaMarkReadOnCopyCode) {
+                    Text("Mark Read on Copy Code")
+                }
+                .disabled(!enableOmnia)
+            } header: {
+                Text("Inbox")
+            }
+
+            Section {
+                Picker("Closed-Notch Display", selection: $closedNotchMode) {
+                    ForEach(OmniaClosedNotchMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .disabled(!enableOmnia)
+
+                Defaults.Toggle(key: .omniaSneakPeekEnabled) {
+                    Text("Incoming Message Sneak Peeks")
+                }
+                .disabled(!enableOmnia || closedNotchMode == .off)
+
+                Defaults.Toggle(key: .omniaHidePreviewText) {
+                    Text("Hide Message Preview Text")
+                }
+                .disabled(!enableOmnia || closedNotchMode == .off || !sneakPeekEnabled)
+
+                Defaults.Toggle(key: .omniaShow2FABanner) {
+                    Text("Verification Code Auto-Banner")
+                }
+                .disabled(!enableOmnia)
+
+                Defaults.Toggle(key: .omniaShowCallAlerts) {
+                    Text("Incoming Call Alerts")
+                }
+                .disabled(!enableOmnia)
+            } header: {
+                Text("Closed Notch")
+            } footer: {
+                Text("When Hide Message Preview Text is on, sneak peeks show the sender name without message text.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                KeyboardShortcuts.Recorder("Open omnia in Notch:", name: .openOmniaNotch)
+            } header: {
+                Text("Keyboard Shortcut")
+            }
+        }
+        .accentColor(.effectiveAccent)
+        .navigationTitle("omnia")
+    }
+
+    private var canSubmitAuth: Bool {
+        let trimmedURL = homeserverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return false }
+        if useAccessToken {
+            return !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !password.isEmpty
+    }
+
+    private func submitAuth() {
+        authError = nil
+        isAuthenticating = true
+        let url = homeserverURL
+        let user = username
+        let pass = password
+        let token = accessToken
+        let usingToken = useAccessToken
+
+        Task {
+            do {
+                if usingToken {
+                    try await manager.signInWithToken(homeserverURL: url, accessToken: token)
+                } else {
+                    try await manager.signIn(homeserverURL: url, username: user, password: pass)
+                }
+                password = ""
+                accessToken = ""
+            } catch {
+                authError = error.localizedDescription
+            }
+            isAuthenticating = false
+        }
+    }
+}
+
+struct ProtonPassSettings: View {
+    @ObservedObject var manager = ProtonPassManager.shared
+    @Default(.enableProtonPass) var enableProtonPass
+    @Default(.protonPassCustomCLIPath) var customCLIPath
+    @Default(.protonPassKeepOpenSeconds) var keepOpenSeconds
+    @Default(.protonPassClipboardClearSeconds) var clipboardClearSeconds
+
+    private var statusText: String {
+        switch manager.authState {
+        case .idle:
+            return manager.detectedCLIPath == nil ? "pass-cli not installed" : "Ready"
+        case .checking:
+            return "Checking session…"
+        case .notInstalled:
+            return "pass-cli not installed"
+        case .notAuthenticated:
+            return "Not signed in"
+        case .loggingIn(_, let isFinishing):
+            return isFinishing ? "Saving session…" : "Waiting for browser login…"
+        case .sessionLocked:
+            return "Session locked"
+        case .authenticated:
+            if let email = manager.accountEmail, !email.isEmpty {
+                return "Signed in (\(email))"
+            }
+            return "Signed in · \(manager.items.count) items"
+        case .error(let msg):
+            return msg
+        }
+    }
+
+    private var statusColor: Color {
+        switch manager.authState {
+        case .authenticated: return .green
+        case .notInstalled, .error: return .red
+        case .notAuthenticated, .sessionLocked: return .orange
+        case .idle, .checking, .loggingIn: return .secondary
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Defaults.Toggle(key: .enableProtonPass) {
+                    Text("Enable Proton Pass Tab")
+                }
+
+                HStack {
+                    Text("Session Status")
+                    Spacer()
+                    Text(statusText)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(statusColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                HStack {
+                    if case .loggingIn = manager.authState {
+                        Button("Cancel Sign-In") {
+                            manager.cancelBrowserLogin()
+                        }
+                    } else if manager.authState == .authenticated {
+                        Button("Refresh Vaults") {
+                            manager.refresh(force: true)
+                        }
+                        .disabled(manager.isLoading)
+
+                        Spacer()
+
+                        Button("Sign Out", role: .destructive) {
+                            manager.logout()
+                        }
+                    } else {
+                        Button("Sign in via Browser") {
+                            manager.startBrowserLogin()
+                        }
+                        .disabled(manager.detectedCLIPath == nil)
+
+                        Button("Check Session") {
+                            manager.refresh(force: true)
+                        }
+                        .disabled(manager.isLoading)
+                    }
+                }
+            } header: {
+                Text("Proton Pass")
+            } footer: {
+                Text("Uses Proton's official pass-cli (brew install protonpass/tap/pass-cli). Decrypted secrets stay in memory only, are evicted 2 minutes after closing the notch, and are wiped immediately on sleep or screen lock.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Picker("Stay open after copying", selection: $keepOpenSeconds) {
+                    Text("30 seconds").tag(30)
+                    Text("60 seconds (Default)").tag(60)
+                    Text("120 seconds").tag(120)
+                    Text("Off (close normally)").tag(0)
+                }
+                .disabled(!enableProtonPass)
+
+                Picker("Auto-clear copied secrets", selection: $clipboardClearSeconds) {
+                    Text("15 seconds").tag(15)
+                    Text("30 seconds (Default)").tag(30)
+                    Text("60 seconds").tag(60)
+                    Text("Never").tag(0)
+                }
+                .disabled(!enableProtonPass)
+            } header: {
+                Text("Behavior & Security")
+            } footer: {
+                Text("Keeping the notch open after copying lets you paste your email/username, then immediately click Password and TOTP without re-searching or losing focus. Passwords, TOTP codes, notes, and hidden fields are marked concealed so clipboard managers ignore them.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                HStack {
+                    Text("Detected pass-cli")
+                    Spacer()
+                    if let path = manager.detectedCLIPath {
+                        Text(path)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text("Not detected")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                TextField("Custom pass-cli path (optional)", text: $customCLIPath, prompt: Text("/opt/homebrew/bin/pass-cli"))
+                    .textFieldStyle(.roundedBorder)
+            } header: {
+                Text("CLI Binary")
+            }
+
+            Section {
+                KeyboardShortcuts.Recorder("Open Proton Pass:", name: .openProtonPass)
+            } header: {
+                Text("Keyboard Shortcut")
+            }
+        }
+        .accentColor(.effectiveAccent)
+        .navigationTitle("Proton Pass")
     }
 }
 
