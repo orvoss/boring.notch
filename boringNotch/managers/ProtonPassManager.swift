@@ -22,6 +22,8 @@ extension Defaults.Keys {
     static let protonPassRequireBiometrics = Key<Bool>("protonPassRequireBiometrics", default: false)
     /// Rank logins matching the host of the frontmost browser's active tab first (uses Automation permission).
     static let protonPassMatchBrowserTab = Key<Bool>("protonPassMatchBrowserTab", default: true)
+    /// Save non-secret vault metadata on disk so the tab opens immediately and updates in the background.
+    static let protonPassOfflineCache = Key<Bool>("protonPassOfflineCache", default: true)
 }
 
 // MARK: - Lightweight Notch State Slice
@@ -169,6 +171,10 @@ final class ProtonPassManager: ObservableObject {
     @Published var isLoadingDetail: Bool = false
     @Published var errorMessage: String?
     @Published var lastUpdated: Date?
+    /// True when the visible vault list came from the offline cache and has not yet been updated live.
+    @Published private(set) var isShowingCachedData: Bool = false
+    /// Timestamp of the last snapshot written to (or loaded from) the offline cache on disk.
+    @Published private(set) var offlineCacheSavedAt: Date? = nil
 
     // Search & Filtering
     @Published var searchQuery: String = "" {
@@ -239,6 +245,7 @@ final class ProtonPassManager: ObservableObject {
     private var lockTask: Task<Void, Never>?
     private var mutationTask: Task<Void, Never>?
     private var tabOpenTask: Task<Void, Never>?
+    private var cacheLoadTask: Task<Void, Never>?
     private var totpCopyTask: Task<Void, Never>?
     private var fallbackTOTPTask: Task<Void, Never>?
     private var browserHostTask: Task<Void, Never>?
@@ -331,10 +338,53 @@ final class ProtonPassManager: ObservableObject {
             }
             .store(in: &defaultsCancellables)
 
-        // Probe the filesystem off the main actor.
-        Task { @MainActor [weak self] in
-            _ = await self?.resolveCLIPath()
+        Defaults.publisher(.protonPassOfflineCache)
+            .dropFirst()
+            .sink { [weak self] change in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if change.newValue {
+                        if self.authState == .authenticated,
+                           !self.items.isEmpty,
+                           let savedAt = self.lastUpdated {
+                            self.persistOfflineCacheIfEnabled(savedAt: savedAt)
+                        }
+                    } else {
+                        self.clearOfflineCache()
+                    }
+                }
+            }
+            .store(in: &defaultsCancellables)
+
+        // Probe the CLI binary and pre-warm the offline vault index off the main actor.
+        let startupEpoch = sessionEpoch
+        cacheLoadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            async let pathTask = self.resolveCLIPath()
+            let shouldLoadCache = Defaults[.protonPassOfflineCache]
+            async let snapshotTask = Self.loadOfflineSnapshotIfEnabled(shouldLoadCache)
+
+            let path = await pathTask
+            let snapshot = await snapshotTask
+            guard !Task.isCancelled, startupEpoch == self.sessionEpoch else { return }
+
+            self.offlineCacheSavedAt = snapshot?.savedAt
+            if path != nil,
+               Defaults[.enableProtonPass],
+               Defaults[.protonPassOfflineCache],
+               !self.isAppLocked,
+               self.items.isEmpty,
+               self.authState == .idle,
+               let snapshot,
+               !snapshot.items.isEmpty {
+                self.applyOfflineSnapshot(snapshot)
+            }
         }
+    }
+
+    private nonisolated static func loadOfflineSnapshotIfEnabled(_ enabled: Bool) async -> ProtonPassOfflineCacheSnapshot? {
+        guard enabled else { return nil }
+        return await ProtonPassOfflineCacheStore.loadAsync()
     }
 
     // MARK: - CLI Path
@@ -469,6 +519,70 @@ final class ProtonPassManager: ObservableObject {
         return detailsCache[item.id]
     }
 
+    // MARK: - Offline Cache
+
+    private func applyOfflineSnapshot(_ snapshot: ProtonPassOfflineCacheSnapshot) {
+        suppressDerivedRecompute = true
+        vaults = snapshot.toVaults()
+        items = snapshot.toItems()
+        if let email = snapshot.accountEmail, !email.isEmpty, accountEmail == nil {
+            accountEmail = email
+        }
+        lastUpdated = snapshot.savedAt
+        isShowingCachedData = true
+        authState = .authenticated
+        suppressDerivedRecompute = false
+        recomputeDerivedLists(itemsChanged: true)
+        refreshNotchState()
+    }
+
+    private func hydrateOfflineCacheIfAvailable(
+        expectedEpoch: UInt64,
+        ignoreAuthState: Bool = false
+    ) async {
+        guard items.isEmpty,
+              Defaults[.protonPassOfflineCache],
+              !isAppLocked else {
+            return
+        }
+        if !ignoreAuthState {
+            guard authState != .notAuthenticated, authState != .sessionLocked else {
+                return
+            }
+        }
+        guard let snapshot = await ProtonPassOfflineCacheStore.loadAsync() else {
+            return
+        }
+        guard !Task.isCancelled,
+              expectedEpoch == sessionEpoch,
+              items.isEmpty,
+              Defaults[.protonPassOfflineCache],
+              !isAppLocked,
+              !snapshot.items.isEmpty else {
+            return
+        }
+        offlineCacheSavedAt = snapshot.savedAt
+        applyOfflineSnapshot(snapshot)
+    }
+
+    private func persistOfflineCacheIfEnabled(savedAt: Date) {
+        guard Defaults[.protonPassOfflineCache] else { return }
+        let snapshot = ProtonPassOfflineCacheSnapshot(
+            savedAt: savedAt,
+            accountEmail: accountEmail,
+            vaults: vaults,
+            items: items
+        )
+        offlineCacheSavedAt = savedAt
+        ProtonPassOfflineCacheStore.enqueueSave(snapshot)
+    }
+
+    /// Removes the saved offline vault index from disk.
+    func clearOfflineCache() {
+        offlineCacheSavedAt = nil
+        ProtonPassOfflineCacheStore.enqueueDelete()
+    }
+
     // MARK: - Lifecycle Hooks
 
     func handleTabOpened() {
@@ -492,11 +606,12 @@ final class ProtonPassManager: ObservableObject {
             return
         }
 
+        let epoch = sessionEpoch
         tabOpenTask?.cancel()
         tabOpenTask = Task { [weak self] in
             guard let self else { return }
             let path = await self.resolveCLIPath()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
 
             guard path != nil else {
                 self.authState = .notInstalled
@@ -507,8 +622,24 @@ final class ProtonPassManager: ObservableObject {
                 return
             }
 
-            let needsFetch: Bool
+            // If memory is empty (e.g. after app launch or wake from sleep), show the saved
+            // offline vault index right away and update it in the background.
             if self.items.isEmpty {
+                await self.hydrateOfflineCacheIfAvailable(expectedEpoch: epoch)
+                guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
+            }
+
+            // Sync selection and begin decrypting the selected item immediately whenever items are
+            // available, even while a background vault refresh is about to run.
+            if !self.items.isEmpty {
+                self.syncSelectionWithFilteredItems()
+                if let item = self.selectedItem {
+                    self.ensureDetailLoaded(for: item)
+                }
+            }
+
+            let needsFetch: Bool
+            if self.items.isEmpty || self.isShowingCachedData || self.errorMessage != nil {
                 needsFetch = true
             } else if let lastUpdated = self.lastUpdated, Date().timeIntervalSince(lastUpdated) > self.cacheTTL {
                 needsFetch = true
@@ -518,11 +649,6 @@ final class ProtonPassManager: ObservableObject {
 
             if needsFetch && !self.isLoading {
                 self.refresh(force: false)
-            } else {
-                self.syncSelectionWithFilteredItems()
-                if let item = self.selectedItem {
-                    self.ensureDetailLoaded(for: item)
-                }
             }
         }
     }
@@ -629,6 +755,9 @@ final class ProtonPassManager: ObservableObject {
         tabOpenTask?.cancel()
         tabOpenTask = nil
 
+        cacheLoadTask?.cancel()
+        cacheLoadTask = nil
+
         detailTask?.cancel()
         detailTask = nil
         detailGeneration &+= 1
@@ -672,6 +801,7 @@ final class ProtonPassManager: ObservableObject {
         detailErrorMessage = nil
         actionStatus = nil
         lastUpdated = nil
+        isShowingCachedData = false
         lastBiometricSuccess = nil
         isGeneratedSecretVisible = false
         suppressDerivedRecompute = false
@@ -688,10 +818,13 @@ final class ProtonPassManager: ObservableObject {
     }
 
     func handleScreenLocked() {
+        let wasAuthenticated = authState == .authenticated
         wipeAllCachedData()
-        if Defaults[.protonPassRequireBiometrics], detectedCLIPath != nil, authState == .authenticated {
+        if Defaults[.protonPassRequireBiometrics], detectedCLIPath != nil, wasAuthenticated {
             isAppLocked = true
             authState = .sessionLocked
+        } else if wasAuthenticated {
+            authState = .idle
         }
     }
 
@@ -780,6 +913,14 @@ final class ProtonPassManager: ObservableObject {
                 self.lastBiometricSuccess = Date()
                 self.isAppLocked = false
                 self.errorMessage = nil
+                await self.hydrateOfflineCacheIfAvailable(expectedEpoch: epoch, ignoreAuthState: true)
+                guard epoch == self.sessionEpoch else { return }
+                if !self.items.isEmpty {
+                    self.syncSelectionWithFilteredItems()
+                    if let current = self.selectedItem {
+                        self.ensureDetailLoaded(for: current)
+                    }
+                }
                 self.refresh(force: true)
             } else {
                 self.errorMessage = "Authentication failed."
@@ -789,6 +930,29 @@ final class ProtonPassManager: ObservableObject {
 
     // MARK: - Refresh & Auth
 
+    /// Handles session-level CLI errors consistently across vault refreshes, detail loads and mutations.
+    /// Returns `true` when the error transitioned `authState` and invalidated cached session data.
+    private func handleAuthError(_ cliError: ProtonPassCLIError) -> Bool {
+        switch cliError {
+        case .notInstalled:
+            wipeAllCachedData()
+            authState = .notInstalled
+            return true
+        case .notAuthenticated:
+            wipeAllCachedData()
+            clearOfflineCache()
+            accountEmail = nil
+            authState = .notAuthenticated
+            return true
+        case .sessionLocked:
+            wipeAllCachedData()
+            authState = .sessionLocked
+            return true
+        default:
+            return false
+        }
+    }
+
     func refresh(force: Bool = true) {
         if cli.isLoginInProgress || isAppLocked {
             return
@@ -797,6 +961,7 @@ final class ProtonPassManager: ObservableObject {
         fetchTask?.cancel()
         refreshGeneration &+= 1
         let generation = refreshGeneration
+        let epoch = sessionEpoch
         isLoading = true
         errorMessage = nil
         if items.isEmpty && authState != .authenticated {
@@ -807,9 +972,9 @@ final class ProtonPassManager: ObservableObject {
             guard let self else { return }
 
             guard let cliPath = await self.resolveCLIPath(force: force) else {
-                guard generation == self.refreshGeneration else { return }
+                guard generation == self.refreshGeneration, epoch == self.sessionEpoch else { return }
+                self.wipeAllCachedData()
                 self.authState = .notInstalled
-                self.isLoading = false
                 return
             }
 
@@ -818,7 +983,7 @@ final class ProtonPassManager: ObservableObject {
                     cliPath: cliPath,
                     includeAccountEmail: self.accountEmail == nil
                 )
-                guard !Task.isCancelled, generation == self.refreshGeneration else { return }
+                guard !Task.isCancelled, generation == self.refreshGeneration, epoch == self.sessionEpoch else { return }
 
                 // Keep details only for items that still exist and have not been modified elsewhere;
                 // then overlay any freshly hydrated details.
@@ -839,7 +1004,9 @@ final class ProtonPassManager: ObservableObject {
                 }
                 self.items = result.items
                 self.authState = .authenticated
-                self.lastUpdated = Date()
+                let now = Date()
+                self.lastUpdated = now
+                self.isShowingCachedData = false
                 if let email = result.accountEmail, !email.isEmpty {
                     self.accountEmail = email
                 }
@@ -852,6 +1019,11 @@ final class ProtonPassManager: ObservableObject {
                 }
                 self.isLoading = false
 
+                // Persist the updated non-secret vault index, avoiding overwriting a complete cache with a partial failure.
+                if result.partialErrors.isEmpty || self.offlineCacheSavedAt == nil {
+                    self.persistOfflineCacheIfEnabled(savedAt: now)
+                }
+
                 self.syncSelectionWithFilteredItems()
                 if let current = self.selectedItem {
                     self.ensureDetailLoaded(for: current)
@@ -861,26 +1033,18 @@ final class ProtonPassManager: ObservableObject {
                     self.isLoading = false
                 }
             } catch let cliError as ProtonPassCLIError {
-                guard !Task.isCancelled, generation == self.refreshGeneration else { return }
+                guard !Task.isCancelled, generation == self.refreshGeneration, epoch == self.sessionEpoch else { return }
                 self.isLoading = false
-                switch cliError {
-                case .notInstalled:
-                    self.authState = .notInstalled
-                case .notAuthenticated:
-                    self.authState = .notAuthenticated
-                    self.items = []
-                    self.detailsCache = [:]
-                case .sessionLocked:
-                    self.authState = .sessionLocked
-                default:
-                    if self.items.isEmpty {
-                        self.authState = .error(cliError.localizedDescription)
-                    } else {
-                        self.errorMessage = cliError.localizedDescription
-                    }
+                if self.handleAuthError(cliError) {
+                    return
+                }
+                if self.items.isEmpty {
+                    self.authState = .error(cliError.localizedDescription)
+                } else {
+                    self.errorMessage = cliError.localizedDescription
                 }
             } catch {
-                guard !Task.isCancelled, generation == self.refreshGeneration else { return }
+                guard !Task.isCancelled, generation == self.refreshGeneration, epoch == self.sessionEpoch else { return }
                 self.isLoading = false
                 if self.items.isEmpty {
                     self.authState = .error(error.localizedDescription)
@@ -973,6 +1137,14 @@ final class ProtonPassManager: ObservableObject {
                 guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
                 self.isLoading = false
                 self.isAppLocked = false
+                await self.hydrateOfflineCacheIfAvailable(expectedEpoch: epoch, ignoreAuthState: true)
+                guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
+                if !self.items.isEmpty {
+                    self.syncSelectionWithFilteredItems()
+                    if let current = self.selectedItem {
+                        self.ensureDetailLoaded(for: current)
+                    }
+                }
                 self.refresh(force: true)
             } catch is CancellationError {
                 if epoch == self.sessionEpoch {
@@ -993,6 +1165,7 @@ final class ProtonPassManager: ObservableObject {
             guard let self else { return }
             _ = try? await self.cli.logout(cliPath: cliPath, force: false)
             self.wipeAllCachedData()
+            self.clearOfflineCache()
             self.isAppLocked = false
             self.accountEmail = nil
             self.authState = .notAuthenticated
@@ -1113,17 +1286,8 @@ final class ProtonPassManager: ObservableObject {
                 self.isLoadingDetail = false
                 self.detailLoadingItemID = nil
                 self.detailTask = nil
-                if let cliError = error as? ProtonPassCLIError {
-                    switch cliError {
-                    case .sessionLocked:
-                        self.authState = .sessionLocked
-                        return
-                    case .notAuthenticated:
-                        self.authState = .notAuthenticated
-                        return
-                    default:
-                        break
-                    }
+                if let cliError = error as? ProtonPassCLIError, self.handleAuthError(cliError) {
+                    return
                 }
                 self.detailErrorMessage = error.localizedDescription
             }
@@ -1511,15 +1675,8 @@ final class ProtonPassManager: ObservableObject {
                 }
             } catch {
                 guard !Task.isCancelled, generation == self.mutationGeneration, epoch == self.sessionEpoch else { return }
-                if let cliError = error as? ProtonPassCLIError {
-                    switch cliError {
-                    case .sessionLocked:
-                        self.authState = .sessionLocked
-                    case .notAuthenticated:
-                        self.authState = .notAuthenticated
-                    default:
-                        break
-                    }
+                if let cliError = error as? ProtonPassCLIError, self.handleAuthError(cliError) {
+                    return
                 }
                 self.setActionStatus(.failure, error.localizedDescription)
             }

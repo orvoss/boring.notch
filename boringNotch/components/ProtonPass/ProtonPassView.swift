@@ -402,10 +402,13 @@ struct ProtonPassView: View {
                 }
             }
 
-            // Partial vault error banner
-            if case .authenticated = manager.authState,
-               let err = manager.errorMessage, !err.isEmpty {
-                partialErrorBanner(err)
+            // Partial vault error banner or offline-cache status banner
+            if case .authenticated = manager.authState {
+                if let err = manager.errorMessage, !err.isEmpty {
+                    partialErrorBanner(err)
+                } else if manager.isShowingCachedData {
+                    offlineCacheBanner
+                }
             }
 
             // Results list
@@ -554,6 +557,60 @@ struct ProtonPassView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(ProtonPassPalette.amber.opacity(0.35), lineWidth: 1)
+                )
+        )
+    }
+
+    private var offlineCacheBanner: some View {
+        HStack(spacing: 5) {
+            if manager.isLoading {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(ProtonPassPalette.violetBright)
+                Text("Offline save · Updating…")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .lineLimit(1)
+            } else {
+                Image(systemName: "icloud.slash")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.5))
+                if let savedAt = manager.lastUpdated {
+                    Text("Offline save · \(savedAt.formatted(.relative(presentation: .named)))")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    Text("Offline save")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.58))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 2)
+
+            if !manager.isLoading {
+                Button("RETRY") {
+                    manager.refresh(force: true)
+                }
+                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                .buttonStyle(.plain)
+                .foregroundStyle(ProtonPassPalette.violetBright)
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3.5)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(manager.isLoading ? ProtonPassPalette.violet.opacity(0.12) : Color.white.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(
+                            manager.isLoading ? ProtonPassPalette.violet.opacity(0.32) : Color.white.opacity(0.1),
+                            lineWidth: 1
+                        )
                 )
         )
     }
@@ -759,33 +816,110 @@ struct ProtonPassView: View {
                             .padding(.bottom, 2)
                         }
                     }
-                } else if manager.isLoadingDetail {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("DECRYPTING ITEM...")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.55))
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let err = manager.detailErrorMessage {
-                    VStack(spacing: 8) {
-                        Spacer()
-                        Text(err)
-                            .font(.system(size: 11))
-                            .foregroundStyle(ProtonPassPalette.coral)
-                            .multilineTextAlignment(.center)
-                        Button("Retry") {
-                            manager.ensureDetailLoaded(for: item)
+                } else {
+                    let previewFields = item.offlinePreviewFields
+                    if !previewFields.isEmpty {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(spacing: 6) {
+                                ForEach(previewFields) { field in
+                                    CredentialCopyBox(
+                                        field: field,
+                                        isCopied: manager.copiedFieldId == field.id,
+                                        isRevealed: false,
+                                        fallbackTOTP: nil,
+                                        onCopy: {
+                                            manager.copyField(field, for: item)
+                                        },
+                                        onToggleReveal: {},
+                                        onOpenURL: field.kind == .url ? { rawURL in
+                                            openURL(rawURL)
+                                        } : nil
+                                    )
+                                    .id("\(item.id)::\(field.id)")
+                                }
+
+                                if manager.isLoadingDetail {
+                                    HStack(spacing: 7) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.8)
+                                        Text("DECRYPTING SECRETS...")
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(.white.opacity(0.55))
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .fill(ProtonPassPalette.cardFill)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 7)
+                                                    .stroke(ProtonPassPalette.cardBorder, lineWidth: 1)
+                                            )
+                                    )
+                                } else if let err = manager.detailErrorMessage {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "lock.slash")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(ProtonPassPalette.coral)
+                                        Text(err)
+                                            .font(.system(size: 10))
+                                            .foregroundStyle(ProtonPassPalette.coral)
+                                            .lineLimit(2)
+                                        Spacer(minLength: 4)
+                                        Button("RETRY") {
+                                            manager.ensureDetailLoaded(for: item)
+                                        }
+                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .buttonStyle(.plain)
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.12)))
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .fill(ProtonPassPalette.coral.opacity(0.08))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 7)
+                                                    .stroke(ProtonPassPalette.coral.opacity(0.28), lineWidth: 1)
+                                            )
+                                    )
+                                }
+                            }
+                            .padding(.bottom, 2)
                         }
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.12)))
-                        Spacer()
+                    } else if manager.isLoadingDetail {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("DECRYPTING ITEM...")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if let err = manager.detailErrorMessage {
+                        VStack(spacing: 8) {
+                            Spacer()
+                            Text(err)
+                                .font(.system(size: 11))
+                                .foregroundStyle(ProtonPassPalette.coral)
+                                .multilineTextAlignment(.center)
+                            Button("Retry") {
+                                manager.ensureDetailLoaded(for: item)
+                            }
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.12)))
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         } else {

@@ -2363,6 +2363,7 @@ struct ProtonPassSettings: View {
     @Default(.protonPassClipboardClearSeconds) var clipboardClearSeconds
     @Default(.protonPassRequireBiometrics) var requireBiometrics
     @Default(.protonPassMatchBrowserTab) var matchBrowserTab
+    @Default(.protonPassOfflineCache) var offlineCache
     @State private var unlockCode: String = ""
 
     private var statusText: String {
@@ -2500,12 +2501,32 @@ struct ProtonPassSettings: View {
             } header: {
                 Text("Proton Pass")
             } footer: {
-                Text("Uses Proton's official pass-cli (brew install protonpass/tap/pass-cli). Decrypted secrets stay in memory only, are hidden from screen recording while visible, are evicted 2 minutes after closing the notch, and are wiped immediately on sleep or screen lock.")
+                Text("Uses Proton's official pass-cli (brew install protonpass/tap/pass-cli). Only non-secret vault metadata (titles, usernames, URLs) is saved locally for instant loading; decrypted secrets stay in memory only, are hidden from screen recording while visible, are evicted 2 minutes after closing the notch, and are wiped immediately on sleep or screen lock.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section {
+                Defaults.Toggle(key: .protonPassOfflineCache) {
+                    Text("Cache vault list offline for instant loading")
+                }
+                .disabled(!enableProtonPass)
+
+                if offlineCache, let savedAt = manager.offlineCacheSavedAt {
+                    HStack {
+                        Text("Offline Cache")
+                        Spacer()
+                        Text("Saved \(savedAt.formatted(.relative(presentation: .named)))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Clear") {
+                            manager.clearOfflineCache()
+                        }
+                        .controlSize(.small)
+                    }
+                    .disabled(!enableProtonPass)
+                }
+
                 Defaults.Toggle(key: .protonPassRequireBiometrics) {
                     Text("Require Touch ID / Biometrics on unlock")
                 }

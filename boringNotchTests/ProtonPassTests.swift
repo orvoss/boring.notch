@@ -1978,6 +1978,213 @@ struct ProtonPassTestSuite {
         }
     }
 
+    func testOfflineCacheRoundTripAndNoSecrets() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("protonpass-cache-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cacheURL = dir.appendingPathComponent("proton-pass-cache.json", isDirectory: false)
+
+        let parsed = try parseList([
+            makeItemJSON(
+                id: "login-1",
+                shareId: "share-a",
+                title: "GitHub",
+                payloadKey: "Login",
+                payload: [
+                    "username": "octocat",
+                    "email": "octo@example.com",
+                    "password": "SUPER_SECRET_PASSWORD_999",
+                    "totp_uri": "otpauth://totp/GitHub:octo?secret=JBSWY3DPEHPK3PXP",
+                    "urls": ["https://github.com/login"],
+                ],
+                note: "TOP_SECRET_LOGIN_NOTE",
+                top: ["pinned": true, "favorite": true, "modify_time": 1_710_000_000]
+            ),
+            makeItemJSON(
+                id: "card-1",
+                shareId: "share-a",
+                title: "Main Visa",
+                payloadKey: "CreditCard",
+                payload: creditCardPayload
+            ),
+            makeItemJSON(
+                id: "note-1",
+                shareId: "share-a",
+                title: "Recovery Codes",
+                payloadKey: "Note",
+                note: "ULTRA_SECRET_RECOVERY_SEED_12345"
+            ),
+        ], vault: "Personal")
+
+        let savedAt = Date(timeIntervalSince1970: 1_720_000_123)
+        let vault = ProtonPassVault(
+            shareId: "share-a",
+            name: "Personal",
+            itemCount: parsed.items.count,
+            lastUpdated: Date(timeIntervalSince1970: 1_719_999_000)
+        )
+        let snapshot = ProtonPassOfflineCacheSnapshot(
+            savedAt: savedAt,
+            accountEmail: "user@proton.me",
+            vaults: [vault],
+            items: parsed.items
+        )
+
+        expectTrue(ProtonPassOfflineCacheStore.save(snapshot, to: cacheURL), "save should succeed")
+        expectTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        // Verify 0600 file permissions.
+        let attrs = try FileManager.default.attributesOfItem(atPath: cacheURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        expectEqual(perms, 0o600, "offline cache file must be 0600")
+
+        // Verify raw file on disk contains NO decrypted secrets.
+        let rawData = try Data(contentsOf: cacheURL)
+        let rawText = try require(String(data: rawData, encoding: .utf8))
+        expectFalse(rawText.contains("SUPER_SECRET_PASSWORD_999"), "password must never be saved to disk")
+        expectFalse(rawText.contains("JBSWY3DPEHPK3PXP"), "TOTP secret must never be saved to disk")
+        expectFalse(rawText.contains("TOP_SECRET_LOGIN_NOTE"), "login note must never be saved to disk")
+        expectFalse(rawText.contains("4111111111111234"), "full card number must never be saved to disk")
+        expectFalse(rawText.contains("ULTRA_SECRET_RECOVERY_SEED_12345"), "secure note body must never be saved to disk")
+
+        // Round-trip load and verify search index works on restored items.
+        let loaded = try require(ProtonPassOfflineCacheStore.load(from: cacheURL))
+        expectEqual(loaded.version, ProtonPassOfflineCacheSnapshot.currentVersion)
+        expectEqual(loaded.accountEmail, "user@proton.me")
+        expectEqual(loaded.savedAt.timeIntervalSince1970, savedAt.timeIntervalSince1970)
+        expectEqual(loaded.toVaults(), [vault])
+
+        let restoredItems = loaded.toItems()
+        expectEqual(restoredItems.count, 3)
+        let login = try require(restoredItems.first(where: { $0.itemId == "login-1" }))
+        expectEqual(login.title, "GitHub")
+        expectEqual(login.username, "octocat")
+        expectEqual(login.email, "octo@example.com")
+        expectEqual(login.searchHosts, ["github.com"])
+        expectEqual(login.searchDomainLabels, ["github"])
+        expectTrue(login.pinned)
+        expectTrue(login.isFavorite)
+        expectTrue(login.hasTotp)
+
+        let ranked = ProtonPassSearchEngine.filterAndRank(
+            items: restoredItems,
+            query: "github",
+            category: .all,
+            vaultShareId: nil,
+            recentIDs: [],
+            frontmostAppName: nil,
+            activeBrowserHost: "github.com"
+        )
+        expectEqual(ranked.first?.itemId, "login-1")
+
+        ProtonPassOfflineCacheStore.delete(at: cacheURL)
+        expectFalse(FileManager.default.fileExists(atPath: cacheURL.path))
+        expectNil(ProtonPassOfflineCacheStore.load(from: cacheURL))
+    }
+
+    func testOfflineCacheRejectsWrongVersionAndCorruptData() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("protonpass-cache-invalid-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let missingURL = dir.appendingPathComponent("does-not-exist.json")
+        expectNil(ProtonPassOfflineCacheStore.load(from: missingURL))
+
+        let corruptURL = dir.appendingPathComponent("corrupt.json")
+        try Data("{not valid json".utf8).write(to: corruptURL)
+        expectNil(ProtonPassOfflineCacheStore.load(from: corruptURL))
+
+        let futureVersionURL = dir.appendingPathComponent("future.json")
+        let futureSnapshot = ProtonPassOfflineCacheSnapshot(
+            version: ProtonPassOfflineCacheSnapshot.currentVersion + 99,
+            savedAt: Date(),
+            accountEmail: "user@proton.me",
+            vaults: [],
+            items: []
+        )
+        expectTrue(ProtonPassOfflineCacheStore.save(futureSnapshot, to: futureVersionURL))
+        expectNil(ProtonPassOfflineCacheStore.load(from: futureVersionURL), "mismatched version should be ignored")
+    }
+
+    func testOfflinePreviewFieldsAreNonSecretOnly() throws {
+        let parsed = try parseList([
+            makeItemJSON(
+                id: "login-distinct",
+                shareId: "s1",
+                title: "GitHub",
+                payloadKey: "Login",
+                payload: [
+                    "username": "octocat",
+                    "email": "octo@example.com",
+                    "password": "hidden-password",
+                    "totp_uri": "otpauth://totp/GitHub?secret=JBSWY3DPEHPK3PXP",
+                    "urls": ["https://github.com", "https://gist.github.com"],
+                ]
+            ),
+            makeItemJSON(
+                id: "login-same",
+                shareId: "s1",
+                title: "Proton",
+                payloadKey: "Login",
+                payload: [
+                    "username": "me@proton.me",
+                    "email": "me@proton.me",
+                    "password": "hidden-password",
+                ]
+            ),
+            makeItemJSON(
+                id: "alias-1",
+                shareId: "s1",
+                title: "Shop Alias",
+                payloadKey: "Alias",
+                top: ["alias_email": "shop.xyz@passmail.net"]
+            ),
+            makeItemJSON(
+                id: "wifi-1",
+                shareId: "s1",
+                title: "Home Wi-Fi",
+                payloadKey: "Wifi",
+                payload: ["ssid": "HomeNet-5G", "password": "wifi-secret-password"]
+            ),
+            makeItemJSON(
+                id: "card-1",
+                shareId: "s1",
+                title: "Card",
+                payloadKey: "CreditCard",
+                payload: creditCardPayload
+            ),
+            makeItemJSON(
+                id: "note-1",
+                shareId: "s1",
+                title: "Secret Note",
+                payloadKey: "Note",
+                note: "secret body"
+            ),
+        ])
+
+        let distinct = try require(parsed.items.first(where: { $0.itemId == "login-distinct" }))
+        expectEqual(distinct.offlinePreviewFields.map(\.id), ["username", "email", "url-0", "url-1"])
+        expectTrue(distinct.offlinePreviewFields.allSatisfy { !$0.isConcealed && $0.shortcutIndex == nil })
+
+        let same = try require(parsed.items.first(where: { $0.itemId == "login-same" }))
+        expectEqual(same.offlinePreviewFields.map(\.id), ["username"])
+
+        let alias = try require(parsed.items.first(where: { $0.itemId == "alias-1" }))
+        expectEqual(alias.offlinePreviewFields.map(\.id), ["aliasAddress"])
+        expectEqual(alias.offlinePreviewFields.first?.value, "shop.xyz@passmail.net")
+
+        let wifi = try require(parsed.items.first(where: { $0.itemId == "wifi-1" }))
+        expectEqual(wifi.offlinePreviewFields.map(\.id), ["ssid"])
+        expectEqual(wifi.offlinePreviewFields.first?.value, "HomeNet-5G")
+
+        let card = try require(parsed.items.first(where: { $0.itemId == "card-1" }))
+        expectTrue(card.offlinePreviewFields.isEmpty)
+
+        let note = try require(parsed.items.first(where: { $0.itemId == "note-1" }))
+        expectTrue(note.offlinePreviewFields.isEmpty)
+    }
+
     // MARK: - Registry
 
     static var allTests: [(name: String, run: (ProtonPassTestSuite) -> () throws -> Void)] {
@@ -2035,6 +2242,9 @@ struct ProtonPassTestSuite {
             ("testUnsupportedSubcommandClassification", ProtonPassTestSuite.testUnsupportedSubcommandClassification),
             ("testPasswordGeneratorHonorsOptions", ProtonPassTestSuite.testPasswordGeneratorHonorsOptions),
             ("testPassphraseGenerator", ProtonPassTestSuite.testPassphraseGenerator),
+            ("testOfflineCacheRoundTripAndNoSecrets", ProtonPassTestSuite.testOfflineCacheRoundTripAndNoSecrets),
+            ("testOfflineCacheRejectsWrongVersionAndCorruptData", ProtonPassTestSuite.testOfflineCacheRejectsWrongVersionAndCorruptData),
+            ("testOfflinePreviewFieldsAreNonSecretOnly", ProtonPassTestSuite.testOfflinePreviewFieldsAreNonSecretOnly),
         ]
     }
 
@@ -2115,6 +2325,9 @@ final class ProtonPassTests: XCTestCase {
     func testUnsupportedSubcommandClassification() { run(ProtonPassTestSuite.testUnsupportedSubcommandClassification) }
     func testPasswordGeneratorHonorsOptions() { run(ProtonPassTestSuite.testPasswordGeneratorHonorsOptions) }
     func testPassphraseGenerator() { run(ProtonPassTestSuite.testPassphraseGenerator) }
+    func testOfflineCacheRoundTripAndNoSecrets() { run(ProtonPassTestSuite.testOfflineCacheRoundTripAndNoSecrets) }
+    func testOfflineCacheRejectsWrongVersionAndCorruptData() { run(ProtonPassTestSuite.testOfflineCacheRejectsWrongVersionAndCorruptData) }
+    func testOfflinePreviewFieldsAreNonSecretOnly() { run(ProtonPassTestSuite.testOfflinePreviewFieldsAreNonSecretOnly) }
 }
 #endif
 
