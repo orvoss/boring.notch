@@ -116,6 +116,10 @@ struct ContentView: View {
         resolvedClosedNotchView == .omniaUnread
     }
 
+    private var isShowingClosedCatWings: Bool {
+        resolvedClosedNotchView == .cat && vm.hasPhysicalNotch
+    }
+
     private var currentOpenNotchHeight: CGFloat {
         switch coordinator.currentView {
         case .omnia:
@@ -163,7 +167,11 @@ struct ContentView: View {
             chinWidth += 60
         case .face:
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
-        case .cat, .inlineHUD, .none:
+        case .cat:
+            if vm.hasPhysicalNotch {
+                chinWidth += 68
+            }
+        case .inlineHUD, .none:
             break
         }
 
@@ -187,7 +195,7 @@ struct ContentView: View {
                         vm.notchState == .open
                         ? Defaults[.cornerRadiusScaling]
                         ? (cornerRadiusInsets.opened.top) : (cornerRadiusInsets.opened.bottom)
-                        : ((isShowingClosedAIUsageWings || isShowingClosedOmniaUnread || isShowingClosedOmniaCall) ? 13 : cornerRadiusInsets.closed.bottom)
+                        : ((isShowingClosedAIUsageWings || isShowingClosedOmniaUnread || isShowingClosedOmniaCall || isShowingClosedCatWings) ? 13 : cornerRadiusInsets.closed.bottom)
                     )
                     .padding([.horizontal, .bottom], vm.notchState == .open ? 12 : 0)
                     .background(.black)

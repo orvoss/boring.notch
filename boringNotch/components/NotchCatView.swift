@@ -188,19 +188,51 @@ final class NotchCatSimulation {
 
     private let edgePadding: CGFloat = 20
 
-    private func bounds(for width: CGFloat) -> (minX: CGFloat, maxX: CGFloat) {
+    private func bounds(for width: CGFloat, tunnelRange: ClosedRange<CGFloat>? = nil) -> (minX: CGFloat, maxX: CGFloat) {
+        let padding: CGFloat = tunnelRange != nil ? 14 : edgePadding
         let half = width * 0.5
-        let minX = min(half, edgePadding)
-        let maxX = max(half, width - edgePadding)
+        let minX = min(half, padding)
+        let maxX = max(half, width - padding)
         return (minX, maxX)
     }
 
-    func step(now: Date, width: CGFloat, reduceMotion: Bool) -> NotchCatRenderSnapshot {
-        let (minX, maxX) = bounds(for: width)
+    private func wingRestPositions(width: CGFloat, tunnelRange: ClosedRange<CGFloat>) -> (left: CGFloat, right: CGFloat) {
+        let leftWingWidth = max(0, tunnelRange.lowerBound)
+        let rightWingWidth = max(0, width - tunnelRange.upperBound)
+        let leftX = max(14, leftWingWidth * 0.5 + 0.5)
+        let rightX = min(width - 14, width - rightWingWidth * 0.5 - 0.5)
+        return (leftX, rightX)
+    }
+
+    func step(
+        now: Date,
+        width: CGFloat,
+        reduceMotion: Bool,
+        tunnelRange: ClosedRange<CGFloat>? = nil
+    ) -> NotchCatRenderSnapshot {
+        let (minX, maxX) = bounds(for: width, tunnelRange: tunnelRange)
 
         if !initializedWidth && width > 1 {
             initializedWidth = true
-            if reduceMotion {
+            if let tunnel = tunnelRange {
+                let wings = wingRestPositions(width: width, tunnelRange: tunnel)
+                if reduceMotion {
+                    x = wings.right
+                    targetX = wings.right
+                    facingRight = false
+                    activity = .sleeping
+                    activityElapsed = 1.5
+                    activityDuration = 12.0
+                } else {
+                    x = wings.left
+                    targetX = wings.right
+                    facingRight = true
+                    activity = .running
+                    runSpeed = CGFloat.random(in: 44...54)
+                    activityElapsed = 0
+                    activityDuration = 5.0
+                }
+            } else if reduceMotion {
                 x = (minX + maxX) * 0.52
                 targetX = x
                 facingRight = true
@@ -228,10 +260,17 @@ final class NotchCatSimulation {
 
         if reduceMotion {
             totalTime += dt * 0.4
-            x = min(max(x, minX), maxX)
+            if let tunnel = tunnelRange {
+                let wings = wingRestPositions(width: width, tunnelRange: tunnel)
+                x = wings.right
+                facingRight = false
+            } else {
+                x = min(max(x, minX), maxX)
+                facingRight = true
+            }
             return NotchCatRenderSnapshot(
                 x: x,
-                facingRight: true,
+                facingRight: facingRight,
                 activity: .sleeping,
                 activityElapsed: 2.0,
                 activityDuration: 12.0,
@@ -247,8 +286,21 @@ final class NotchCatSimulation {
         x = min(max(x, minX), maxX)
         targetX = min(max(targetX, minX), maxX)
 
+        // If layout resized into wing mode while resting inside the camera tunnel, snap to nearest wing.
+        if let tunnel = tunnelRange, activity != .running, tunnel.contains(x) {
+            let wings = wingRestPositions(width: width, tunnelRange: tunnel)
+            if abs(x - wings.left) <= abs(x - wings.right) {
+                x = wings.left
+                facingRight = true
+            } else {
+                x = wings.right
+                facingRight = false
+            }
+            targetX = x
+        }
+
         updateMicroAnimations(dt: dt)
-        updateActivity(dt: dt, minX: minX, maxX: maxX)
+        updateActivity(dt: dt, width: width, minX: minX, maxX: maxX, tunnelRange: tunnelRange)
 
         let blinkAmount: Double
         if blinkTimer > 0 && blinkDuration > 0 {
@@ -292,7 +344,7 @@ final class NotchCatSimulation {
 
         switch next {
         case .running:
-            pickDistantRunTarget(minX: minX, maxX: maxX)
+            pickDistantRunTarget(width: width, minX: minX, maxX: maxX, tunnelRange: nil)
             activityDuration = 5.0
         case .sitting:
             activityDuration = 4.0
@@ -332,17 +384,36 @@ final class NotchCatSimulation {
         }
     }
 
-    private func updateActivity(dt: Double, minX: CGFloat, maxX: CGFloat) {
+    private func updateActivity(
+        dt: Double,
+        width: CGFloat,
+        minX: CGFloat,
+        maxX: CGFloat,
+        tunnelRange: ClosedRange<CGFloat>?
+    ) {
         switch activity {
         case .running:
             let delta = targetX - x
             let distance = abs(delta)
             if distance <= 1.2 || maxX - minX < 4 {
                 x = targetX
-                transitionAfterRun(minX: minX, maxX: maxX)
+                if let tunnel = tunnelRange {
+                    // Face inward toward the notch when resting on a side wing so tail & z's stay inside the wing.
+                    let mid = (tunnel.lowerBound + tunnel.upperBound) * 0.5
+                    facingRight = x < mid
+                }
+                transitionAfterRun(width: width, minX: minX, maxX: maxX, tunnelRange: tunnelRange)
             } else {
                 facingRight = delta >= 0
-                let step = min(distance, runSpeed * CGFloat(dt))
+                // Dart briskly while fully hidden behind the physical camera notch so transitions feel snappy.
+                let isDeepInsideTunnel: Bool
+                if let tunnel = tunnelRange {
+                    isDeepInsideTunnel = x > (tunnel.lowerBound + 15) && x < (tunnel.upperBound - 15)
+                } else {
+                    isDeepInsideTunnel = false
+                }
+                let effectiveSpeed = isDeepInsideTunnel ? max(runSpeed * 3.2, 165) : runSpeed
+                let step = min(distance, effectiveSpeed * CGFloat(dt))
                 x += (delta >= 0 ? step : -step)
                 runCycle += dt * Double(runSpeed / 4.8)
             }
@@ -351,7 +422,7 @@ final class NotchCatSimulation {
             if activityElapsed >= activityDuration {
                 let roll = Double.random(in: 0..<1)
                 if roll < 0.45 {
-                    startRunning(minX: minX, maxX: maxX)
+                    startRunning(width: width, minX: minX, maxX: maxX, tunnelRange: tunnelRange)
                 } else if roll < 0.80 {
                     startLyingDown()
                 } else {
@@ -367,7 +438,7 @@ final class NotchCatSimulation {
                 } else if roll < 0.78 {
                     startStretching()
                 } else {
-                    startRunning(minX: minX, maxX: maxX)
+                    startRunning(width: width, minX: minX, maxX: maxX, tunnelRange: tunnelRange)
                 }
             }
 
@@ -383,12 +454,17 @@ final class NotchCatSimulation {
 
         case .stretching:
             if activityElapsed >= activityDuration {
-                startRunning(minX: minX, maxX: maxX)
+                startRunning(width: width, minX: minX, maxX: maxX, tunnelRange: tunnelRange)
             }
         }
     }
 
-    private func transitionAfterRun(minX: CGFloat, maxX: CGFloat) {
+    private func transitionAfterRun(
+        width: CGFloat,
+        minX: CGFloat,
+        maxX: CGFloat,
+        tunnelRange: ClosedRange<CGFloat>?
+    ) {
         let roll = Double.random(in: 0..<1)
         if roll < 0.38 {
             startLyingDown()
@@ -398,18 +474,37 @@ final class NotchCatSimulation {
             startSleeping()
         } else {
             // Playful zoomies back across the bar
-            startRunning(minX: minX, maxX: maxX)
+            startRunning(width: width, minX: minX, maxX: maxX, tunnelRange: tunnelRange)
         }
     }
 
-    private func startRunning(minX: CGFloat, maxX: CGFloat) {
+    private func startRunning(
+        width: CGFloat,
+        minX: CGFloat,
+        maxX: CGFloat,
+        tunnelRange: ClosedRange<CGFloat>?
+    ) {
         activity = .running
         activityElapsed = 0
         activityDuration = 6.0
-        pickDistantRunTarget(minX: minX, maxX: maxX)
+        pickDistantRunTarget(width: width, minX: minX, maxX: maxX, tunnelRange: tunnelRange)
     }
 
-    private func pickDistantRunTarget(minX: CGFloat, maxX: CGFloat) {
+    private func pickDistantRunTarget(
+        width: CGFloat,
+        minX: CGFloat,
+        maxX: CGFloat,
+        tunnelRange: ClosedRange<CGFloat>?
+    ) {
+        if let tunnel = tunnelRange {
+            let wings = wingRestPositions(width: width, tunnelRange: tunnel)
+            let mid = (tunnel.lowerBound + tunnel.upperBound) * 0.5
+            targetX = x < mid ? wings.right : wings.left
+            facingRight = targetX >= x
+            runSpeed = CGFloat.random(in: 42...54)
+            return
+        }
+
         let span = max(0, maxX - minX)
         let mid = (minX + maxX) * 0.5
         if span < 12 {
@@ -463,16 +558,19 @@ private enum NotchCatRenderer {
         in context: GraphicsContext,
         size: CGSize,
         snapshot: NotchCatRenderSnapshot,
-        style: NotchCatStyle
+        style: NotchCatStyle,
+        tunnelRange: ClosedRange<CGFloat>? = nil
     ) {
         let palette = NotchCatPalette.forStyle(style)
-        let groundY = size.height - 3.0
+        let isWingMode = tunnelRange != nil
+        let heightFitScale = min(1.0, max(0.72, (size.height - 4.0) / 22.0))
+        let catScale: CGFloat = isWingMode ? min(0.88, heightFitScale) : heightFitScale
+        let bottomMargin: CGFloat = size.height >= 30 ? 5.0 : 3.0
+        let groundY = size.height - bottomMargin
 
         var catCtx = context
         catCtx.translateBy(x: snapshot.x, y: groundY)
-        if !snapshot.facingRight {
-            catCtx.scaleBy(x: -1, y: 1)
-        }
+        catCtx.scaleBy(x: snapshot.facingRight ? catScale : -catScale, y: catScale)
 
         switch snapshot.activity {
         case .running:
@@ -483,9 +581,20 @@ private enum NotchCatRenderer {
             drawLyingDown(in: catCtx, palette: palette, snapshot: snapshot)
         case .sleeping:
             drawSleeping(in: catCtx, palette: palette, snapshot: snapshot)
-            drawSleepingZs(in: context, groundY: groundY, snapshot: snapshot)
+            drawSleepingZs(in: context, groundY: groundY, scale: catScale, snapshot: snapshot)
         case .stretching:
             drawStretching(in: catCtx, palette: palette, snapshot: snapshot)
+        }
+
+        // Mask the center hardware camera cutout so the cat cleanly ducks into and emerges from the notch.
+        if let tunnel = tunnelRange, tunnel.upperBound > tunnel.lowerBound {
+            let maskRect = CGRect(
+                x: tunnel.lowerBound,
+                y: 0,
+                width: tunnel.upperBound - tunnel.lowerBound,
+                height: size.height
+            )
+            context.fill(Path(maskRect), with: .color(.black))
         }
     }
 
@@ -742,21 +851,22 @@ private enum NotchCatRenderer {
     private static func drawSleepingZs(
         in context: GraphicsContext,
         groundY: CGFloat,
+        scale: CGFloat,
         snapshot: NotchCatRenderSnapshot
     ) {
         guard snapshot.activityElapsed > 0.35 else { return }
         let fadeIn = min(1.0, (snapshot.activityElapsed - 0.35) / 0.5)
         let dir: CGFloat = snapshot.facingRight ? 1.0 : -1.0
-        let originX = snapshot.x + dir * 5.2
+        let originX = snapshot.x + dir * 5.0 * scale
 
         for i in 0..<3 {
             let phase = (snapshot.activityElapsed * 0.38 + Double(i) * 0.333).truncatingRemainder(dividingBy: 1.0)
             let alpha = sin(phase * .pi) * 0.78 * fadeIn
             guard alpha > 0.03 else { continue }
 
-            let zX = originX + dir * CGFloat(phase) * 5.5 + CGFloat(sin(phase * .pi * 2.0)) * 1.2
-            let zY = groundY - 10.6 - CGFloat(phase) * 8.2
-            let sz = 2.8 + CGFloat(phase) * 2.0
+            let zX = originX + dir * CGFloat(phase) * 5.2 * scale + CGFloat(sin(phase * .pi * 2.0)) * 1.1 * scale
+            let zY = groundY - (10.4 + CGFloat(phase) * 8.0) * scale
+            let sz = (2.7 + CGFloat(phase) * 1.9) * scale
 
             var zPath = Path()
             zPath.move(to: CGPoint(x: zX - sz * 0.5, y: zY - sz * 0.5))
@@ -1076,12 +1186,18 @@ private enum NotchCatRenderer {
 struct NotchCatStageView: View {
     let style: NotchCatStyle
     let externalSimulation: NotchCatSimulation?
+    let tunnelRange: ClosedRange<CGFloat>?
     @State private var ownedSimulation = NotchCatSimulation()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(style: NotchCatStyle, externalSimulation: NotchCatSimulation? = nil) {
+    init(
+        style: NotchCatStyle,
+        externalSimulation: NotchCatSimulation? = nil,
+        tunnelRange: ClosedRange<CGFloat>? = nil
+    ) {
         self.style = style
         self.externalSimulation = externalSimulation
+        self.tunnelRange = tunnelRange
     }
 
     private var activeSimulation: NotchCatSimulation {
@@ -1094,13 +1210,15 @@ struct NotchCatStageView: View {
                 let snapshot = activeSimulation.step(
                     now: timeline.date,
                     width: size.width,
-                    reduceMotion: reduceMotion
+                    reduceMotion: reduceMotion,
+                    tunnelRange: tunnelRange
                 )
                 NotchCatRenderer.draw(
                     in: context,
                     size: size,
                     snapshot: snapshot,
-                    style: style
+                    style: style,
+                    tunnelRange: tunnelRange
                 )
             }
         }
@@ -1112,28 +1230,26 @@ struct NotchCatClosedView: View {
     @EnvironmentObject var vm: BoringViewModel
     @Default(.notchCatStyle) var catStyle
 
-    private var stageWidth: CGFloat {
-        max(164, vm.closedNotchSize.width - 20)
-    }
+    private let wingWidth: CGFloat = 34
 
     var body: some View {
         if vm.hasPhysicalNotch {
-            VStack(spacing: 0) {
-                // Match the physical camera notch housing so the cat runway sits cleanly underneath it.
-                Color.clear
-                    .frame(
-                        width: max(0, vm.closedNotchSize.width - 20),
-                        height: vm.effectiveClosedNotchHeight
-                    )
+            // Keep exact closed notch height (no extra vertical depth).
+            // The cat lives on the left/right wings beside the physical camera notch
+            // and darts behind the camera bezel to pop out the opposite wing.
+            let centerWidth = max(0, vm.closedNotchSize.width)
+            let totalWidth = wingWidth + centerWidth + wingWidth
+            let tunnel = wingWidth...(wingWidth + centerWidth)
 
-                NotchCatStageView(style: catStyle)
-                    .frame(width: stageWidth, height: 24)
-                    .padding(.bottom, 3)
-            }
+            NotchCatStageView(style: catStyle, tunnelRange: tunnel)
+                .frame(width: totalWidth, height: vm.effectiveClosedNotchHeight)
         } else {
-            // Non-notch displays have no hardware camera housing blocking the center of the bar.
+            // Non-notch displays have no camera cutout: stay at exact closed notch size.
             NotchCatStageView(style: catStyle)
-                .frame(width: stageWidth, height: max(24, vm.effectiveClosedNotchHeight))
+                .frame(
+                    width: max(120, vm.closedNotchSize.width - 20),
+                    height: vm.effectiveClosedNotchHeight
+                )
         }
     }
 }
