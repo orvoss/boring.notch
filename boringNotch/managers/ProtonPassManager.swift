@@ -254,7 +254,7 @@ final class ProtonPassManager: ObservableObject {
     private var clipboardClearTask: Task<Void, Never>?
     private var keepOpenTask: Task<Void, Never>?
     private var closedSelectionRetentionTask: Task<Void, Never>?
-    private var secretEvictionTask: Task<Void, Never>?
+    private var prefetchTask: Task<Void, Never>?
 
     // Generation counters: a cancelled task must never clear state that a newer replacement owns.
     private var refreshGeneration: UInt64 = 0
@@ -288,9 +288,6 @@ final class ProtonPassManager: ObservableObject {
 
     /// Refresh vaults automatically if older than 5 minutes when tab opens.
     private let cacheTTL: TimeInterval = 300
-
-    /// Cached secrets (item details, fallback TOTP codes) are dropped after the notch has been closed this long.
-    private let secretEvictionDelay: TimeInterval = 120
 
     /// Window during which a successful biometric check is reused.
     private let biometricGraceSeconds: TimeInterval = 60
@@ -378,6 +375,10 @@ final class ProtonPassManager: ObservableObject {
                let snapshot,
                !snapshot.items.isEmpty {
                 self.applyOfflineSnapshot(snapshot)
+                // Pre-warm live vaults & decrypted details in the background so opening the tab is instant.
+                if !self.isLoading {
+                    self.refresh(force: false)
+                }
             }
         }
     }
@@ -592,8 +593,6 @@ final class ProtonPassManager: ObservableObject {
 
         closedSelectionRetentionTask?.cancel()
         closedSelectionRetentionTask = nil
-        secretEvictionTask?.cancel()
-        secretEvictionTask = nil
 
         if frontmostAppName == nil,
            let app = NSWorkspace.shared.frontmostApplication,
@@ -657,27 +656,24 @@ final class ProtonPassManager: ObservableObject {
     func handleTabHidden() {
         isTabActive = false
         isGeneratedSecretVisible = false
+        prefetchTask?.cancel()
+        prefetchTask = nil
         if !revealedFieldIDs.isEmpty {
             revealedFieldIDs.removeAll()
         }
         refreshNotchState()
     }
 
-    private var hasCachedSensitiveData: Bool {
-        !detailsCache.isEmpty
-            || !fallbackTOTPCodes.isEmpty
-            || !revealedFieldIDs.isEmpty
-            || lastCopiedChangeCount != nil
-    }
-
-    /// Called on every notch close. Closes unrelated to Proton Pass must not push out eviction, so the
-    /// selection-retention and eviction timers are only armed when Proton Pass was actually used since the
-    /// last close, and an already-running eviction timer is never restarted.
+    /// Called on every notch close. Hides any revealed secrets immediately and resets the search filter
+    /// after a short grace period; decrypted item details stay in memory while unlocked and are wiped on
+    /// screen sleep, explicit lock or sign-out.
     func handleNotchClosed() {
         let wasActive = wasProtonPassActiveSinceLastClose
         wasProtonPassActiveSinceLastClose = false
         isTabActive = false
         isGeneratedSecretVisible = false
+        prefetchTask?.cancel()
+        prefetchTask = nil
         if !revealedFieldIDs.isEmpty {
             revealedFieldIDs.removeAll()
         }
@@ -702,33 +698,6 @@ final class ProtonPassManager: ObservableObject {
                 self.recomputeDerivedLists()
             }
         }
-
-        guard hasCachedSensitiveData, secretEvictionTask == nil else { return }
-        let evictionDelay = secretEvictionDelay
-        secretEvictionTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(evictionDelay))
-            guard let self, !Task.isCancelled else { return }
-            self.evictSensitiveCache()
-            self.secretEvictionTask = nil
-        }
-    }
-
-    /// Drops every decrypted detail, generated code and reveal state; item metadata (titles, usernames,
-    /// URLs) stays so reopening is instant and the selected item's detail is lazily re-fetched.
-    private func evictSensitiveCache() {
-        detailTask?.cancel()
-        detailTask = nil
-        detailGeneration &+= 1
-        detailLoadingItemID = nil
-        isLoadingDetail = false
-        cancelItemScopedTasks()
-
-        detailsCache = [:]
-        fallbackTOTPCodes = [:]
-        revealedFieldIDs.removeAll()
-        detailErrorMessage = nil
-        copiedFieldId = nil
-        lastBiometricSuccess = nil
     }
 
     /// Cancels work tied to the currently selected item (fallback TOTP fetches, pending TOTP copies).
@@ -764,6 +733,9 @@ final class ProtonPassManager: ObservableObject {
         detailLoadingItemID = nil
         isLoadingDetail = false
 
+        prefetchTask?.cancel()
+        prefetchTask = nil
+
         unlockTask?.cancel()
         unlockTask = nil
         mutationTask?.cancel()
@@ -779,8 +751,6 @@ final class ProtonPassManager: ObservableObject {
     private func wipeAllCachedData() {
         keepOpenTask?.cancel()
         closedSelectionRetentionTask?.cancel()
-        secretEvictionTask?.cancel()
-        secretEvictionTask = nil
         invalidateSession()
 
         suppressDerivedRecompute = true
@@ -990,7 +960,10 @@ final class ProtonPassManager: ObservableObject {
                 let freshByID = Dictionary(result.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 var mergedDetails = self.detailsCache.filter { entry in
                     guard let fresh = freshByID[entry.key] else { return false }
-                    return fresh.modifiedAt == entry.value.item.modifiedAt
+                    if let freshMod = fresh.modifiedAt, let cachedMod = entry.value.item.modifiedAt {
+                        return freshMod == cachedMod
+                    }
+                    return true
                 }
                 for (key, detail) in result.details {
                     mergedDetails[key] = detail
@@ -1228,12 +1201,14 @@ final class ProtonPassManager: ObservableObject {
         }
     }
 
-    /// Loads the full (decrypted) item lazily. The vault listing carries metadata only, so secrets are
-    /// fetched here for the one item the user is looking at.
+    /// Ensures the full (decrypted) item is in `detailsCache`. Bulk vault refreshes normally hydrate
+    /// every item via `--show-secrets`; this falls back to `pass-cli item view` when an item was not
+    /// hydrated yet (e.g. cold start from the offline cache or a policy-restricted vault).
     func ensureDetailLoaded(for item: ProtonPassItem) {
         if let cached = detailsCache[item.id] {
-            // A load for a different item is no longer wanted once a cached item is shown.
-            if let loadingID = detailLoadingItemID, loadingID != item.id {
+            // Cancel any in-flight detail fetch (whether for this item or a previous one) now that
+            // the detail is already available in memory.
+            if detailTask != nil || isLoadingDetail {
                 detailTask?.cancel()
                 detailTask = nil
                 detailGeneration &+= 1
@@ -1244,11 +1219,16 @@ final class ProtonPassManager: ObservableObject {
             if detailNeedsFallbackTOTP(cached, item: item) {
                 fetchFallbackTOTP(for: item)
             }
+            scheduleDetailPrefetch()
             return
         }
 
         guard let cliPath = detectedCLIPath else { return }
         if detailLoadingItemID == item.id, detailTask != nil { return }
+
+        // Pause speculative prefetching so the user's selected item has full priority.
+        prefetchTask?.cancel()
+        prefetchTask = nil
 
         detailTask?.cancel()
         detailGeneration &+= 1
@@ -1276,6 +1256,7 @@ final class ProtonPassManager: ObservableObject {
                 if self.detailNeedsFallbackTOTP(detail, item: item) {
                     self.fetchFallbackTOTP(for: item)
                 }
+                self.scheduleDetailPrefetch()
             } catch is CancellationError {
                 if generation == self.detailGeneration {
                     self.isLoadingDetail = false
@@ -1290,6 +1271,54 @@ final class ProtonPassManager: ObservableObject {
                     return
                 }
                 self.detailErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Quietly pre-decrypts the next few visible items when `detailsCache` is missing entries (e.g. for
+    /// vaults where `--show-secrets` is restricted by policy or unsupported by the installed CLI).
+    /// No-op when bulk hydration already populated `detailsCache`.
+    private func scheduleDetailPrefetch() {
+        guard isTabActive,
+              !isAppLocked,
+              !isLoading,
+              !isLoadingDetail,
+              let cliPath = detectedCLIPath else {
+            return
+        }
+
+        let currentID = currentSelectionID
+        let candidates = filteredItems
+            .filter { $0.id != currentID && detailsCache[$0.id] == nil }
+            .prefix(5)
+        guard !candidates.isEmpty else { return }
+
+        let targets = Array(candidates)
+        let epoch = sessionEpoch
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard let self else { return }
+            for item in targets {
+                guard !Task.isCancelled,
+                      epoch == self.sessionEpoch,
+                      self.isTabActive,
+                      !self.isAppLocked else {
+                    return
+                }
+                if self.detailsCache[item.id] != nil { continue }
+                if let detail = try? await self.cli.fetchItemDetail(
+                    cliPath: cliPath,
+                    shareId: item.shareId,
+                    itemId: item.itemId,
+                    vaultName: item.vaultName
+                ) {
+                    guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
+                    self.detailsCache[item.id] = detail
+                }
+            }
+            if epoch == self.sessionEpoch {
+                self.prefetchTask = nil
             }
         }
     }

@@ -19,6 +19,7 @@ final class ProtonPassCLIService: @unchecked Sendable {
 
     private let lock = NSLock()
     private var activeLoginProcess: Process?
+    private var unsupportedShowSecretsCLIPaths = Set<String>()
     private let maxConcurrentVaults = 3
 
     private init() {}
@@ -714,9 +715,21 @@ final class ProtonPassCLIService: @unchecked Sendable {
         )
     }
 
-    /// Lists the items of one vault WITHOUT `--show-secrets`: the list carries titles, usernames, URLs and
-    /// other metadata only, so passwords, card numbers, notes and keys are never bulk-decrypted into memory.
-    /// The full item is fetched lazily with `fetchItemDetail` when the user selects it.
+    private func isShowSecretsUnsupported(for cliPath: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return unsupportedShowSecretsCLIPaths.contains(cliPath)
+    }
+
+    private func markShowSecretsUnsupported(for cliPath: String) {
+        lock.lock()
+        unsupportedShowSecretsCLIPaths.insert(cliPath)
+        lock.unlock()
+    }
+
+    /// Lists the items of one vault with `--show-secrets` so every item's detail is hydrated in a single
+    /// CLI call per vault (avoiding a slow `pass-cli item view` subprocess on every selection).
+    /// Falls back to metadata-only listing if vault policy blocks bulk secrets or the CLI lacks the flag.
     private func fetchItemsForVault(
         cliPath: String,
         shareId: String,
@@ -724,13 +737,41 @@ final class ProtonPassCLIService: @unchecked Sendable {
         sharedWithMe: Bool
     ) async throws -> ItemBatch {
         // Use --flag=value because Proton share IDs are base64url and can begin with '-'.
-        let data = try await runCLI(
+        if !isShowSecretsUnsupported(for: cliPath) {
+            do {
+                let data = try await runCLI(
+                    cliPath: cliPath,
+                    arguments: ["item", "list", "--share-id=\(shareId)", "--output", "json", "--show-secrets"],
+                    timeoutSeconds: 30
+                )
+                let parsed = try ProtonPassJSONParser.parseItemList(
+                    from: data,
+                    vaultName: vaultName,
+                    shareIdOverride: shareId,
+                    sharedWithMe: sharedWithMe
+                )
+                return ItemBatch(items: parsed.items, details: parsed.hydratedDetails)
+            } catch let error as ProtonPassCLIError {
+                switch error {
+                case .hiddenByPolicy:
+                    break
+                case .unsupported:
+                    markShowSecretsUnsupported(for: cliPath)
+                case .commandFailed(let msg) where msg.lowercased().contains("show-secrets"):
+                    markShowSecretsUnsupported(for: cliPath)
+                default:
+                    throw error
+                }
+            }
+        }
+
+        let fallback = try await runCLI(
             cliPath: cliPath,
             arguments: ["item", "list", "--share-id=\(shareId)", "--output", "json"],
             timeoutSeconds: 30
         )
         let parsed = try ProtonPassJSONParser.parseItemList(
-            from: data,
+            from: fallback,
             vaultName: vaultName,
             shareIdOverride: shareId,
             sharedWithMe: sharedWithMe
