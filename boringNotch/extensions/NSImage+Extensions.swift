@@ -140,6 +140,192 @@ extension NSImage {
         
         return brightness
     }
+
+    /// Trims symmetric near-black letterbox/pillarbox bars (common on YouTube thumbnails
+    /// and auto-generated Topic covers) and center-crops non-square artwork to 1:1.
+    func preparedForAlbumArt() -> NSImage {
+        guard let cgImage = self.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return self
+        }
+
+        let origWidth = cgImage.width
+        let origHeight = cgImage.height
+        guard origWidth >= 16, origHeight >= 16 else {
+            return self
+        }
+
+        var workingImage = cgImage
+
+        if let trimmed = Self.trimSymmetricBlackBars(from: workingImage) {
+            workingImage = trimmed
+        }
+
+        let width = workingImage.width
+        let height = workingImage.height
+        if abs(width - height) > 2 {
+            let side = min(width, height)
+            let cropRect = CGRect(
+                x: (width - side) / 2,
+                y: (height - side) / 2,
+                width: side,
+                height: side
+            )
+            if let squared = workingImage.cropping(to: cropRect) {
+                workingImage = squared
+            }
+        }
+
+        if workingImage === cgImage {
+            return self
+        }
+
+        return NSImage(
+            cgImage: workingImage,
+            size: NSSize(width: workingImage.width, height: workingImage.height)
+        )
+    }
+
+    private static func trimSymmetricBlackBars(from cgImage: CGImage) -> CGImage? {
+        let origWidth = cgImage.width
+        let origHeight = cgImage.height
+        let maxAnalysisSide: CGFloat = 240
+        let scale = min(1.0, maxAnalysisSide / CGFloat(max(origWidth, origHeight)))
+        let w = max(16, Int((CGFloat(origWidth) * scale).rounded()))
+        let h = max(16, Int((CGFloat(origHeight) * scale).rounded()))
+
+        let bytesPerRow = w * 4
+        var pixels = [UInt8](repeating: 0, count: h * bytesPerRow)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        guard let context = CGContext(
+            data: &pixels,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        context.interpolationQuality = .low
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let blackThreshold: UInt8 = 18
+        let barMatchRatio = 0.97
+
+        func isBlackPixel(x: Int, y: Int) -> Bool {
+            let offset = y * bytesPerRow + x * 4
+            return pixels[offset] <= blackThreshold
+                && pixels[offset + 1] <= blackThreshold
+                && pixels[offset + 2] <= blackThreshold
+        }
+
+        func isBlackRow(_ y: Int) -> Bool {
+            var blackCount = 0
+            for x in 0..<w {
+                if isBlackPixel(x: x, y: y) {
+                    blackCount += 1
+                }
+            }
+            return Double(blackCount) / Double(w) >= barMatchRatio
+        }
+
+        func isBlackColumn(_ x: Int, yStart: Int, yEnd: Int) -> Bool {
+            let span = yEnd - yStart
+            guard span > 0 else { return false }
+            var blackCount = 0
+            for y in yStart..<yEnd {
+                if isBlackPixel(x: x, y: y) {
+                    blackCount += 1
+                }
+            }
+            return Double(blackCount) / Double(span) >= barMatchRatio
+        }
+
+        var topBars = 0
+        while topBars < h / 2 && isBlackRow(topBars) {
+            topBars += 1
+        }
+
+        var bottomBars = 0
+        while bottomBars < h / 2 && isBlackRow(h - 1 - bottomBars) {
+            bottomBars += 1
+        }
+
+        let minBarY = max(2, Int(Double(h) * 0.03))
+        let maxAsymmetryY = max(4, Int(Double(h) * 0.06))
+        let shouldTrimY = topBars >= minBarY
+            && bottomBars >= minBarY
+            && abs(topBars - bottomBars) <= maxAsymmetryY
+            && (h - topBars - bottomBars) >= Int(Double(h) * 0.40)
+
+        let yStart = shouldTrimY ? min(topBars + 1, h / 2 - 1) : 0
+        let yEnd = shouldTrimY ? max(h - bottomBars - 1, h / 2 + 1) : h
+
+        var leftBars = 0
+        while leftBars < w / 2 && isBlackColumn(leftBars, yStart: yStart, yEnd: yEnd) {
+            leftBars += 1
+        }
+
+        var rightBars = 0
+        while rightBars < w / 2 && isBlackColumn(w - 1 - rightBars, yStart: yStart, yEnd: yEnd) {
+            rightBars += 1
+        }
+
+        let minBarX = max(2, Int(Double(w) * 0.03))
+        let maxAsymmetryX = max(4, Int(Double(w) * 0.06))
+        let shouldTrimX = leftBars >= minBarX
+            && rightBars >= minBarX
+            && abs(leftBars - rightBars) <= maxAsymmetryX
+            && (w - leftBars - rightBars) >= Int(Double(w) * 0.40)
+
+        guard shouldTrimY || shouldTrimX else {
+            return nil
+        }
+
+        let xStart = shouldTrimX ? min(leftBars + 1, w / 2 - 1) : 0
+        let xEnd = shouldTrimX ? max(w - rightBars - 1, w / 2 + 1) : w
+
+        // Guard against genuinely all-black artwork: ensure the remaining interior has visible content.
+        let innerW = xEnd - xStart
+        let innerH = yEnd - yStart
+        guard innerW > 0, innerH > 0 else { return nil }
+
+        let stepX = max(1, innerW / 16)
+        let stepY = max(1, innerH / 16)
+        var lumaSum: Double = 0
+        var samples = 0
+        var sy = yStart
+        while sy < yEnd {
+            var sx = xStart
+            while sx < xEnd {
+                let offset = sy * bytesPerRow + sx * 4
+                let r = Double(pixels[offset]) / 255.0
+                let g = Double(pixels[offset + 1]) / 255.0
+                let b = Double(pixels[offset + 2]) / 255.0
+                lumaSum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                samples += 1
+                sx += stepX
+            }
+            sy += stepY
+        }
+
+        guard samples > 0, (lumaSum / Double(samples)) > 0.03 else {
+            return nil
+        }
+
+        let scaleX = Double(origWidth) / Double(w)
+        let scaleY = Double(origHeight) / Double(h)
+        let cropX = max(0, Int((Double(xStart) * scaleX).rounded()))
+        let cropY = max(0, Int((Double(yStart) * scaleY).rounded()))
+        let cropW = min(origWidth - cropX, Int((Double(innerW) * scaleX).rounded()))
+        let cropH = min(origHeight - cropY, Int((Double(innerH) * scaleY).rounded()))
+
+        guard cropW >= 16, cropH >= 16 else { return nil }
+        return cgImage.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH))
+    }
 }
 
 extension Color {

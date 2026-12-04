@@ -276,6 +276,7 @@ extension Defaults.Keys {
     
     // MARK: Media Controller
     static let mediaController = Key<MediaControllerType>("mediaController", default: defaultMediaController)
+    static let prioritizeMusicAppsOverBrowsers = Key<Bool>("prioritizeMusicAppsOverBrowsers", default: true)
     
     // MARK: Advanced Settings
     static let useCustomAccentColor = Key<Bool>("useCustomAccentColor", default: false)

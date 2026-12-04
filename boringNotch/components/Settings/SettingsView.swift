@@ -679,6 +679,12 @@ struct Media: View {
                         object: nil
                     )
                 }
+                if mediaController == .nowPlaying {
+                    Defaults.Toggle(
+                        "Prioritize music apps over browsers",
+                        key: .prioritizeMusicAppsOverBrowsers
+                    )
+                }
             } header: {
                 Text("Media Source")
             } footer: {
@@ -696,7 +702,9 @@ struct Media: View {
                     }
                 } else {
                     Text(
-                        "'Now Playing' was the only option on previous versions and works with all media apps."
+                        mediaController == .nowPlaying
+                            ? "'Now Playing' works with all media apps. Prioritizing music apps keeps Spotify or Apple Music active when a browser video plays."
+                            : "'Now Playing' was the only option on previous versions and works with all media apps."
                     )
                     .foregroundStyle(.secondary)
                     .font(.caption)

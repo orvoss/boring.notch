@@ -55,6 +55,7 @@ class MusicManager: ObservableObject {
     @Published var isFavoriteTrack: Bool = false
 
     private var artworkData: Data? = nil
+    private var artworkUpdateGeneration: UInt64 = 0
 
     // Store last values at the time artwork was changed
     private var lastArtworkTitle: String = "I'm Handsome"
@@ -189,7 +190,7 @@ class MusicManager: ObservableObject {
                 self.updateIdleState(state: state.isPlaying)
             }
 
-            if state.isPlaying && !state.title.isEmpty && !state.artist.isEmpty {
+            if state.isPlaying && !state.title.isEmpty {
                 self.updateSneakPeek()
             }
         }
@@ -211,6 +212,8 @@ class MusicManager: ObservableObject {
             if artworkChanged, let artwork = state.artwork {
                 self.updateArtwork(artwork)
             } else if state.artwork == nil {
+                // Cancel any in-flight artwork decode from the previous track
+                self.artworkUpdateGeneration &+= 1
                 // Try to use app icon if no artwork but track changed
                 if let appIconImage = AppIconAsNSImage(for: state.bundleIdentifier) {
                     self.usingAppIconForArtwork = true
@@ -228,7 +231,7 @@ class MusicManager: ObservableObject {
             }
 
             // Only update sneak peek if there's actual content and something changed
-            if !state.title.isEmpty && !state.artist.isEmpty && state.isPlaying {
+            if !state.title.isEmpty && state.isPlaying {
                 self.updateSneakPeek()
             }
 
@@ -523,13 +526,18 @@ class MusicManager: ObservableObject {
     }
 
     private func updateArtwork(_ artworkData: Data) {
+        artworkUpdateGeneration &+= 1
+        let generation = artworkUpdateGeneration
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
 
-            if let artworkImage = NSImage(data: artworkData) {
+            if let rawImage = NSImage(data: artworkData) {
+                let preparedImage = rawImage.preparedForAlbumArt()
                 DispatchQueue.main.async { [weak self] in
-                    self?.usingAppIconForArtwork = false
-                    self?.updateAlbumArt(newAlbumArt: artworkImage)
+                    guard let self = self, self.artworkUpdateGeneration == generation else { return }
+                    self.usingAppIconForArtwork = false
+                    self.updateAlbumArt(newAlbumArt: preparedImage)
                 }
             }
         }
