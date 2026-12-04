@@ -569,7 +569,10 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         }
 
         if let pinnedBundleID = currentPinnedBundleID, isAppRunning(pinnedBundleID) {
-            if pinnedIsPlaying || await isDedicatedAppPlaying(pinnedBundleID) {
+            if pinnedIsPlaying {
+                return
+            }
+            if await isDedicatedAppPlaying(pinnedBundleID) {
                 return
             }
             // Pinned music app is paused and browser isn't playing either (e.g. Twitter video ended):
