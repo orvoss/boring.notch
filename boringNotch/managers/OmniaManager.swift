@@ -143,10 +143,15 @@ final class OmniaClosedNotchState: ObservableObject {
     }
 
     var shouldShowUnreadBadge: Bool {
-        Defaults[.enableOmnia]
-            && isSignedIn
-            && Defaults[.omniaClosedNotchMode] == .unreadWhenIdle
-            && unreadCount > 0
+        guard Defaults[.enableOmnia], isSignedIn, unreadCount > 0 else { return false }
+        switch Defaults[.closedNotchDefaultView] {
+        case .omnia:
+            return true
+        case .automatic:
+            return Defaults[.omniaClosedNotchMode] == .unreadWhenIdle
+        case .music, .aiUsage, .face, .none:
+            return false
+        }
     }
 
     // Each setter only assigns (and so only publishes) on a real change.
@@ -740,10 +745,15 @@ final class OmniaManager: ObservableObject {
     }
 
     var shouldShowClosedNotchUnreadBadge: Bool {
-        Defaults[.enableOmnia]
-            && isSignedIn
-            && Defaults[.omniaClosedNotchMode] == .unreadWhenIdle
-            && totalUnreadCount > 0
+        guard Defaults[.enableOmnia], isSignedIn, totalUnreadCount > 0 else { return false }
+        switch Defaults[.closedNotchDefaultView] {
+        case .omnia:
+            return true
+        case .automatic:
+            return Defaults[.omniaClosedNotchMode] == .unreadWhenIdle
+        case .music, .aiUsage, .face, .none:
+            return false
+        }
     }
 
     // MARK: Lifecycle & Authentication

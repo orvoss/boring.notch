@@ -685,7 +685,15 @@ final class AIUsageManager: ObservableObject {
         }
 
         bind(Defaults.publisher(.showAIUsageOnClosedNotch).dropFirst()) { manager in
-            manager.refreshIfStale()
+            if manager.isClosedNotchDisplayActive {
+                manager.refreshIfStale()
+            }
+        }
+
+        bind(Defaults.publisher(.closedNotchDefaultView).dropFirst()) { manager in
+            if manager.isClosedNotchDisplayActive {
+                manager.refreshIfStale()
+            }
         }
 
         bind(Defaults.publisher(.aiUsagePinnedProvider).dropFirst()) { manager in
@@ -776,13 +784,24 @@ final class AIUsageManager: ObservableObject {
 
     // MARK: Polling
 
+    private var isClosedNotchDisplayActive: Bool {
+        switch Defaults[.closedNotchDefaultView] {
+        case .automatic:
+            return Defaults[.showAIUsageOnClosedNotch]
+        case .aiUsage:
+            return true
+        case .music, .omnia, .face, .none:
+            return false
+        }
+    }
+
     /// Background polling only runs while enabled, awake, unlocked, and something can actually show
-    /// the data (closed-notch readout on, or the AI Usage tab open).
+    /// the data (closed-notch readout active, or the AI Usage tab open).
     private var isPollingAllowed: Bool {
         Defaults[.enableAIUsage]
             && !isSystemAsleep
             && !isScreenLocked
-            && (Defaults[.showAIUsageOnClosedNotch] || BoringViewCoordinator.shared.currentView == .aiUsage)
+            && (isClosedNotchDisplayActive || BoringViewCoordinator.shared.currentView == .aiUsage)
     }
 
     private func pauseInFlightWork() {

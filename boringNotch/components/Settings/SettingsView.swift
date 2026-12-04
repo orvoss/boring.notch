@@ -140,6 +140,7 @@ struct GeneralSettings: View {
     }
     @EnvironmentObject var vm: BoringViewModel
     @ObservedObject var coordinator = BoringViewCoordinator.shared
+    @ObservedObject var omniaClosedState = OmniaManager.shared.closedNotchState
 
     @Default(.mirrorShape) var mirrorShape
     @Default(.showEmojis) var showEmojis
@@ -153,6 +154,9 @@ struct GeneralSettings: View {
     @Default(.automaticallySwitchDisplay) var automaticallySwitchDisplay
     @Default(.enableGestures) var enableGestures
     @Default(.openNotchOnHover) var openNotchOnHover
+    @Default(.closedNotchDefaultView) var closedNotchDefaultView
+    @Default(.enableAIUsage) var enableAIUsage
+    @Default(.enableOmnia) var enableOmnia
     
 
     var body: some View {
@@ -267,6 +271,8 @@ struct GeneralSettings: View {
 
             NotchBehaviour()
 
+            minimisedNotchSettings()
+
             gestureControls()
         }
         .toolbar {
@@ -350,6 +356,47 @@ struct GeneralSettings: View {
             }
         } header: {
             Text("Notch behavior")
+        }
+    }
+
+    @ViewBuilder
+    func minimisedNotchSettings() -> some View {
+        Section {
+            Picker("Default view when minimised", selection: $closedNotchDefaultView) {
+                ForEach(ClosedNotchDefaultView.allCases) { option in
+                    Text(option.displayName).tag(option)
+                }
+            }
+            .onChange(of: closedNotchDefaultView) { _, newValue in
+                if newValue == .music && !coordinator.musicLiveActivityEnabled {
+                    coordinator.musicLiveActivityEnabled = true
+                }
+            }
+
+            if closedNotchDefaultView == .aiUsage
+                || closedNotchDefaultView == .omnia
+                || closedNotchDefaultView == .face
+            {
+                Defaults.Toggle(key: .closedNotchAllowMusicOverride) {
+                    Text("Show music live activity while playing")
+                }
+            }
+
+            if closedNotchDefaultView == .aiUsage && !enableAIUsage {
+                Text("AI Usage is currently disabled. Enable it in AI Usage settings to show usage when minimised.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if closedNotchDefaultView == .omnia && (!enableOmnia || !omniaClosedState.isSignedIn) {
+                Text("Enable and sign in to omnia in omnia settings to show unread counts when minimised.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("Minimised notch")
+        } footer: {
+            Text(closedNotchDefaultView.description)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -1251,6 +1298,8 @@ struct Appearance: View {
     @Default(.useMusicVisualizer) var useMusicVisualizer
     @Default(.customVisualizers) var customVisualizers
     @Default(.selectedVisualizer) var selectedVisualizer
+    @Default(.showNotHumanFace) var showNotHumanFace
+    @Default(.closedNotchDefaultView) var closedNotchDefaultView
 
     let icons: [String] = ["logo2"]
     @State private var selectedIcon: String = "logo2"
@@ -1476,6 +1525,11 @@ struct Appearance: View {
                 }
                 Defaults.Toggle(key: .showNotHumanFace) {
                     Text("Show cool face animation while inactive")
+                }
+                if showNotHumanFace && closedNotchDefaultView != .automatic && closedNotchDefaultView != .face {
+                    Text("Overridden by Default view when minimised (\(closedNotchDefaultView.displayName)) in General settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             } header: {
                 HStack {
@@ -1900,9 +1954,14 @@ struct AIUsageSettings: View {
     @Default(.cliProxyBaseURL) var cliProxyBaseURL
     @Default(.enableLocalCodexBar) var enableLocalCodexBar
     @Default(.aiUsageAntigravityAllModels) var aiUsageAntigravityAllModels
+    @Default(.closedNotchDefaultView) var closedNotchDefaultView
 
     @State private var cliProxyKeyInput: String = CLIProxyKeyStore.load()
     @State private var keySaveTask: Task<Void, Never>?
+
+    private var isClosedNotchAIUsageEnabled: Bool {
+        showAIUsageOnClosedNotch || closedNotchDefaultView == .aiUsage
+    }
 
     var body: some View {
         Form {
@@ -1991,12 +2050,18 @@ struct AIUsageSettings: View {
                 }
                 .disabled(!enableAIUsage)
 
+                if showAIUsageOnClosedNotch && closedNotchDefaultView != .automatic && closedNotchDefaultView != .aiUsage {
+                    Text("Overridden by Default view when minimised (\(closedNotchDefaultView.displayName)) in General settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Picker("Closed-notch layout", selection: $aiUsageClosedNotchStyle) {
                     ForEach(AIUsageClosedNotchStyle.allCases, id: \.self) { style in
                         Text(style.displayName).tag(style)
                     }
                 }
-                .disabled(!enableAIUsage || !showAIUsageOnClosedNotch)
+                .disabled(!enableAIUsage || !isClosedNotchAIUsageEnabled)
 
                 if aiUsageClosedNotchStyle == .wings {
                     Picker("Closed-notch provider", selection: $aiUsagePinnedProvider) {
@@ -2009,7 +2074,7 @@ struct AIUsageSettings: View {
                             Text(aiUsagePinnedProvider.capitalized).tag(aiUsagePinnedProvider)
                         }
                     }
-                    .disabled(!enableAIUsage || !showAIUsageOnClosedNotch)
+                    .disabled(!enableAIUsage || !isClosedNotchAIUsageEnabled)
                 }
 
                 Picker("Only show on closed notch when", selection: $aiUsageClosedNotchMinPercent) {
@@ -2019,7 +2084,7 @@ struct AIUsageSettings: View {
                     Text("Usage ≥ 75%").tag(Double(75))
                     Text("Usage ≥ 85%").tag(Double(85))
                 }
-                .disabled(!enableAIUsage || !showAIUsageOnClosedNotch)
+                .disabled(!enableAIUsage || !isClosedNotchAIUsageEnabled)
                 Defaults.Toggle(key: .aiUsageShowRemaining) {
                     Text("Show remaining quota instead of used")
                 }
@@ -2102,6 +2167,7 @@ struct OmniaSettings: View {
     @Default(.omniaHidePreviewText) var hidePreviewText
     @Default(.omniaShow2FABanner) var show2FABanner
     @Default(.omniaShowCallAlerts) var showCallAlerts
+    @Default(.closedNotchDefaultView) var closedNotchDefaultView
 
     @State private var useAccessToken: Bool = false
     @State private var username: String = ""
@@ -2282,6 +2348,12 @@ struct OmniaSettings: View {
                     }
                 }
                 .disabled(!enableOmnia)
+
+                if closedNotchMode == .unreadWhenIdle && closedNotchDefaultView != .automatic && closedNotchDefaultView != .omnia {
+                    Text("Idle unread badge is overridden by Default view when minimised (\(closedNotchDefaultView.displayName)) in General settings.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 Defaults.Toggle(key: .omniaSneakPeekEnabled) {
                     Text("Incoming Message Sneak Peeks")

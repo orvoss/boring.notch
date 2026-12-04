@@ -38,6 +38,10 @@ struct ContentView: View {
     @Default(.enableAIUsage) var enableAIUsage
     @Default(.showAIUsageOnClosedNotch) var showAIUsageOnClosedNotch
     @Default(.aiUsageClosedNotchStyle) var aiUsageClosedNotchStyle
+    @Default(.enableOmnia) var enableOmnia
+    @Default(.omniaClosedNotchMode) var omniaClosedNotchMode
+    @Default(.closedNotchDefaultView) var closedNotchDefaultView
+    @Default(.closedNotchAllowMusicOverride) var closedNotchAllowMusicOverride
 
     // Shared interactive spring for movement/resizing to avoid conflicting animations
     private let animationSpring = Animation.interactiveSpring(response: 0.38, dampingFraction: 0.8, blendDuration: 0)
@@ -60,33 +64,43 @@ struct ContentView: View {
         )
     }
 
+    private var resolvedClosedNotchView: ClosedNotchResolvedView {
+        ClosedNotchResolvedView.resolve(
+            notchState: vm.notchState,
+            hideOnClosed: vm.hideOnClosed,
+            defaultView: closedNotchDefaultView,
+            allowMusicOverride: closedNotchAllowMusicOverride,
+            expandingView: coordinator.expandingView,
+            showPowerStatusNotifications: Defaults[.showPowerStatusNotifications],
+            sneakPeekState: coordinator.sneakPeek,
+            inlineHUD: Defaults[.inlineHUD],
+            omniaShouldShowCall: omniaState.shouldShowCall,
+            omniaHasActiveCall: omniaState.activeCallAlert != nil,
+            omniaShouldShowSneakPeek: omniaState.shouldShowSneakPeek,
+            omniaHasActiveSneakPeek: omniaState.activeSneakPeek != nil,
+            isMusicActive: musicManager.isPlaying || !musicManager.isPlayerIdle,
+            musicLiveActivityEnabled: coordinator.musicLiveActivityEnabled,
+            enableAIUsage: enableAIUsage,
+            showAIUsageOnClosedNotch: showAIUsageOnClosedNotch,
+            aiUsageHasContent: aiUsageState.hasClosedNotchContent,
+            enableOmnia: enableOmnia,
+            omniaIsSignedIn: omniaState.isSignedIn,
+            omniaClosedNotchMode: omniaClosedNotchMode,
+            omniaUnreadCount: omniaState.unreadCount,
+            showNotHumanFace: showNotHumanFace
+        )
+    }
+
     private var isShowingClosedOmniaCall: Bool {
-        vm.notchState == .closed
-            && !vm.hideOnClosed
-            && omniaState.shouldShowCall
-            && omniaState.activeCallAlert != nil
+        resolvedClosedNotchView == .omniaCall
     }
 
     private var isShowingClosedOmniaSneakPeek: Bool {
-        !isShowingClosedOmniaCall
-            && !coordinator.expandingView.show
-            && !(coordinator.sneakPeek.show && Defaults[.inlineHUD] && coordinator.sneakPeek.type != .music && coordinator.sneakPeek.type != .battery)
-            && vm.notchState == .closed
-            && !vm.hideOnClosed
-            && omniaState.shouldShowSneakPeek
-            && omniaState.activeSneakPeek != nil
+        resolvedClosedNotchView == .omniaSneakPeek
     }
 
     private var isShowingClosedAIUsage: Bool {
-        !isShowingClosedOmniaCall
-            && !isShowingClosedOmniaSneakPeek
-            && !coordinator.expandingView.show
-            && vm.notchState == .closed
-            && (!musicManager.isPlaying && musicManager.isPlayerIdle)
-            && enableAIUsage
-            && showAIUsageOnClosedNotch
-            && aiUsageState.hasClosedNotchContent
-            && !vm.hideOnClosed
+        resolvedClosedNotchView == .aiUsage
     }
 
     private var isShowingClosedAIUsageWings: Bool {
@@ -94,14 +108,7 @@ struct ContentView: View {
     }
 
     private var isShowingClosedOmniaUnread: Bool {
-        !isShowingClosedOmniaCall
-            && !isShowingClosedOmniaSneakPeek
-            && !coordinator.expandingView.show
-            && vm.notchState == .closed
-            && (!musicManager.isPlaying && musicManager.isPlayerIdle)
-            && !isShowingClosedAIUsage
-            && !vm.hideOnClosed
-            && omniaState.shouldShowUnreadBadge
+        resolvedClosedNotchView == .omniaUnread
     }
 
     private var currentOpenNotchHeight: CGFloat {
@@ -134,30 +141,25 @@ struct ContentView: View {
     private var computedChinWidth: CGFloat {
         var chinWidth: CGFloat = vm.closedNotchSize.width
 
-        if coordinator.expandingView.type == .battery && coordinator.expandingView.show
-            && vm.notchState == .closed && Defaults[.showPowerStatusNotifications]
-        {
+        switch resolvedClosedNotchView {
+        case .batteryNotification:
             chinWidth = 640
-        } else if isShowingClosedOmniaCall {
+        case .omniaCall:
             chinWidth += 68
-        } else if isShowingClosedOmniaSneakPeek {
+        case .omniaSneakPeek:
             chinWidth = max(chinWidth, 320)
-        } else if (!coordinator.expandingView.show || coordinator.expandingView.type == .music)
-            && vm.notchState == .closed && (musicManager.isPlaying || !musicManager.isPlayerIdle)
-            && coordinator.musicLiveActivityEnabled && !vm.hideOnClosed
-        {
+        case .music:
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
-        } else if isShowingClosedAIUsage {
-            if Defaults[.aiUsageClosedNotchStyle] == .wings {
+        case .aiUsage:
+            if aiUsageClosedNotchStyle == .wings {
                 chinWidth += 56
             }
-        } else if isShowingClosedOmniaUnread {
+        case .omniaUnread:
             chinWidth += 60
-        } else if !coordinator.expandingView.show && vm.notchState == .closed
-            && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace]
-            && !vm.hideOnClosed
-        {
+        case .face:
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
+        case .inlineHUD, .none:
+            break
         }
 
         return chinWidth
@@ -280,12 +282,23 @@ struct ContentView: View {
                 notifiedLayout
                     .sensoryFeedback(.alignment, trigger: haptics)
                     .contextMenu {
+                        Picker("Minimised View", selection: $closedNotchDefaultView) {
+                            ForEach(ClosedNotchDefaultView.allCases) { option in
+                                Text(option.displayName).tag(option)
+                            }
+                        }
+                        Divider()
                         Button("Settings") {
                             DispatchQueue.main.async {
                                 SettingsWindowController.shared.showWindow()
                             }
                         }
                         .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
+                    }
+                    .onChange(of: closedNotchDefaultView) { _, newValue in
+                        if newValue == .music && !coordinator.musicLiveActivityEnabled {
+                            coordinator.musicLiveActivityEnabled = true
+                        }
                     }
                 if vm.chinHeight > 0 {
                     Rectangle()
@@ -349,42 +362,51 @@ struct ContentView: View {
                     .padding(.top, 40)
                     Spacer()
                 } else {
-                    if coordinator.expandingView.type == .battery && coordinator.expandingView.show
-                        && vm.notchState == .closed && Defaults[.showPowerStatusNotifications]
-                    {
-                        BatteryNotificationClosedNotchView(
-                            closedNotchWidth: vm.closedNotchSize.width,
-                            closedNotchHeight: vm.effectiveClosedNotchHeight
-                        )
-                      } else if coordinator.sneakPeek.show && Defaults[.inlineHUD] && (coordinator.sneakPeek.type != .music) && (coordinator.sneakPeek.type != .battery) && vm.notchState == .closed {
-                          InlineHUD(type: $coordinator.sneakPeek.type, value: $coordinator.sneakPeek.value, icon: $coordinator.sneakPeek.icon, hoverAnimation: $isHovering, gestureProgress: $gestureProgress)
-                              .transition(.opacity)
-                      } else if isShowingClosedOmniaCall, let callAlert = omniaState.activeCallAlert {
-                          OmniaClosedCallView(alert: callAlert)
-                              .frame(alignment: .center)
-                              .transition(.opacity)
-                      } else if isShowingClosedOmniaSneakPeek, let peekItem = omniaState.activeSneakPeek {
-                          OmniaClosedSneakPeekView(item: peekItem)
-                              .frame(alignment: .center)
-                              .transition(.opacity)
-                      } else if (!coordinator.expandingView.show || coordinator.expandingView.type == .music) && vm.notchState == .closed && (musicManager.isPlaying || !musicManager.isPlayerIdle) && coordinator.musicLiveActivityEnabled && !vm.hideOnClosed {
-                          MusicLiveActivity()
-                              .frame(alignment: .center)
-                      } else if isShowingClosedAIUsage {
-                          AIUsageClosedNotchView()
-                              .frame(alignment: .center)
-                      } else if isShowingClosedOmniaUnread {
-                          OmniaClosedUnreadWingsView()
-                              .frame(alignment: .center)
-                      } else if !coordinator.expandingView.show && vm.notchState == .closed && (!musicManager.isPlaying && musicManager.isPlayerIdle) && Defaults[.showNotHumanFace] && !vm.hideOnClosed  {
-                          BoringFaceAnimation()
-                       } else if vm.notchState == .open {
-                           BoringHeader()
-                               .frame(height: max(24, vm.effectiveClosedNotchHeight))
-                               .opacity(gestureProgress != 0 ? 1.0 - min(abs(gestureProgress) * 0.1, 0.3) : 1.0)
-                       } else {
-                           Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
-                       }
+                    if vm.notchState == .open {
+                        BoringHeader()
+                            .frame(height: max(24, vm.effectiveClosedNotchHeight))
+                            .opacity(gestureProgress != 0 ? 1.0 - min(abs(gestureProgress) * 0.1, 0.3) : 1.0)
+                    } else {
+                        switch resolvedClosedNotchView {
+                        case .batteryNotification:
+                            BatteryNotificationClosedNotchView(
+                                closedNotchWidth: vm.closedNotchSize.width,
+                                closedNotchHeight: vm.effectiveClosedNotchHeight
+                            )
+                        case .inlineHUD:
+                            InlineHUD(type: $coordinator.sneakPeek.type, value: $coordinator.sneakPeek.value, icon: $coordinator.sneakPeek.icon, hoverAnimation: $isHovering, gestureProgress: $gestureProgress)
+                                .transition(.opacity)
+                        case .omniaCall:
+                            if let callAlert = omniaState.activeCallAlert {
+                                OmniaClosedCallView(alert: callAlert)
+                                    .frame(alignment: .center)
+                                    .transition(.opacity)
+                            } else {
+                                Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
+                            }
+                        case .omniaSneakPeek:
+                            if let peekItem = omniaState.activeSneakPeek {
+                                OmniaClosedSneakPeekView(item: peekItem)
+                                    .frame(alignment: .center)
+                                    .transition(.opacity)
+                            } else {
+                                Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
+                            }
+                        case .music:
+                            MusicLiveActivity()
+                                .frame(alignment: .center)
+                        case .aiUsage:
+                            AIUsageClosedNotchView()
+                                .frame(alignment: .center)
+                        case .omniaUnread:
+                            OmniaClosedUnreadWingsView()
+                                .frame(alignment: .center)
+                        case .face:
+                            BoringFaceAnimation()
+                        case .none:
+                            Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
+                        }
+                    }
 
                       if coordinator.sneakPeek.show {
                           if (coordinator.sneakPeek.type != .music) && (coordinator.sneakPeek.type != .battery) && !Defaults[.inlineHUD] && vm.notchState == .closed {
@@ -778,6 +800,116 @@ struct ContentView: View {
             if Defaults[.enableHaptics] {
                 haptics.toggle()
             }
+        }
+    }
+}
+
+enum ClosedNotchResolvedView: Equatable {
+    case none
+    case batteryNotification
+    case inlineHUD
+    case omniaCall
+    case omniaSneakPeek
+    case music
+    case aiUsage
+    case omniaUnread
+    case face
+
+    static func resolve(
+        notchState: NotchState,
+        hideOnClosed: Bool,
+        defaultView: ClosedNotchDefaultView,
+        allowMusicOverride: Bool,
+        expandingView: ExpandedItem,
+        showPowerStatusNotifications: Bool,
+        sneakPeekState: sneakPeek,
+        inlineHUD: Bool,
+        omniaShouldShowCall: Bool,
+        omniaHasActiveCall: Bool,
+        omniaShouldShowSneakPeek: Bool,
+        omniaHasActiveSneakPeek: Bool,
+        isMusicActive: Bool,
+        musicLiveActivityEnabled: Bool,
+        enableAIUsage: Bool,
+        showAIUsageOnClosedNotch: Bool,
+        aiUsageHasContent: Bool,
+        enableOmnia: Bool,
+        omniaIsSignedIn: Bool,
+        omniaClosedNotchMode: OmniaClosedNotchMode,
+        omniaUnreadCount: Int,
+        showNotHumanFace: Bool
+    ) -> ClosedNotchResolvedView {
+        guard notchState == .closed else { return .none }
+
+        if expandingView.type == .battery && expandingView.show && showPowerStatusNotifications {
+            return .batteryNotification
+        }
+
+        if sneakPeekState.show && inlineHUD && sneakPeekState.type != .music && sneakPeekState.type != .battery {
+            return .inlineHUD
+        }
+
+        guard !hideOnClosed else { return .none }
+
+        if omniaShouldShowCall && omniaHasActiveCall {
+            return .omniaCall
+        }
+
+        if !expandingView.show && omniaShouldShowSneakPeek && omniaHasActiveSneakPeek {
+            return .omniaSneakPeek
+        }
+
+        if expandingView.show && expandingView.type == .music && isMusicActive && (musicLiveActivityEnabled || defaultView == .music) {
+            return .music
+        }
+
+        if expandingView.show {
+            return .none
+        }
+
+        let canShowMusic = isMusicActive && musicLiveActivityEnabled
+        let canShowAIUsageData = enableAIUsage && aiUsageHasContent
+        let canShowOmniaUnreadData = enableOmnia && omniaIsSignedIn && omniaUnreadCount > 0
+
+        switch defaultView {
+        case .automatic:
+            if canShowMusic {
+                return .music
+            }
+            if canShowAIUsageData && showAIUsageOnClosedNotch {
+                return .aiUsage
+            }
+            if canShowOmniaUnreadData && omniaClosedNotchMode == .unreadWhenIdle {
+                return .omniaUnread
+            }
+            if showNotHumanFace {
+                return .face
+            }
+            return .none
+
+        case .music:
+            return isMusicActive ? .music : .none
+
+        case .aiUsage:
+            if allowMusicOverride && canShowMusic {
+                return .music
+            }
+            return canShowAIUsageData ? .aiUsage : .none
+
+        case .omnia:
+            if allowMusicOverride && canShowMusic {
+                return .music
+            }
+            return canShowOmniaUnreadData ? .omniaUnread : .none
+
+        case .face:
+            if allowMusicOverride && canShowMusic {
+                return .music
+            }
+            return .face
+
+        case .none:
+            return .none
         }
     }
 }

@@ -68,6 +68,46 @@ enum OptionKeyAction: String, CaseIterable, Identifiable, Defaults.Serializable 
     var id: String { self.rawValue }
 }
 
+// Default view shown when the notch is minimised (closed)
+enum ClosedNotchDefaultView: String, CaseIterable, Identifiable, Defaults.Serializable, Sendable {
+    case automatic = "automatic"
+    case music = "music"
+    case aiUsage = "aiUsage"
+    case omnia = "omnia"
+    case face = "face"
+    case none = "none"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .music: return "Music"
+        case .aiUsage: return "AI Usage"
+        case .omnia: return "omnia Unread"
+        case .face: return "Cool Face"
+        case .none: return "None (Empty)"
+        }
+    }
+
+    var description: String {
+        switch self {
+        case .automatic:
+            return "Shows Music while playing, then falls back to AI Usage, omnia unread, or Cool Face based on each feature's closed-notch settings."
+        case .music:
+            return "Shows the music live activity while playing and keeps the notch blank when idle."
+        case .aiUsage:
+            return "Shows your AI Usage readout when minimised (stays blank if no usage data is available)."
+        case .omnia:
+            return "Shows the omnia unread badge when you have unread messages and stays blank when caught up."
+        case .face:
+            return "Shows the cool face animation when minimised."
+        case .none:
+            return "Keeps the minimised notch blank. Transient alerts such as HUDs, calls, and sneak peeks still appear if enabled."
+        }
+    }
+}
+
 extension Defaults.Keys {
     // MARK: General
     static let menubarIcon = Key<Bool>("menubarIcon", default: true)
@@ -91,6 +131,14 @@ extension Defaults.Keys {
     static let nonNotchHeight = Key<CGFloat>("nonNotchHeight", default: 32)
     static let notchHeight = Key<CGFloat>("notchHeight", default: 32)
     //static let openLastTabByDefault = Key<Bool>("openLastTabByDefault", default: false)
+    static let closedNotchDefaultView = Key<ClosedNotchDefaultView>(
+        "closedNotchDefaultView",
+        default: .automatic
+    )
+    static let closedNotchAllowMusicOverride = Key<Bool>(
+        "closedNotchAllowMusicOverride",
+        default: false
+    )
     static let showOnLockScreen = Key<Bool>("showOnLockScreen", default: false)
     static let hideFromScreenRecording = Key<Bool>("hideFromScreenRecording", default: false)
     
