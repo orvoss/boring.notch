@@ -101,21 +101,32 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
 
     deinit {
         streamTask?.cancel()
-        
-        if let pipeHandler = self.pipeHandler {
-            Task { await pipeHandler.close()
-            }
+
+        let pipeHandler = self.pipeHandler
+        let process = self.process
+        self.process = nil
+        self.pipeHandler = nil
+
+        if let pipeHandler {
+            Task { await pipeHandler.close() }
         }
-        
-        if let process = self.process {
-            if process.isRunning {
-                process.terminate()
+
+        // Never block the deallocating thread (often the main thread): ask the
+        // helper to terminate, then reap it on a background queue, escalating
+        // to SIGKILL if it ignores SIGTERM.
+        if let process, process.isRunning {
+            process.terminate()
+            DispatchQueue.global(qos: .utility).async {
+                let deadline = Date().addingTimeInterval(2)
+                while process.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
                 process.waitUntilExit()
             }
         }
-
-        self.process = nil
-        self.pipeHandler = nil
     }
 
     // MARK: - Protocol Implementation
@@ -267,11 +278,17 @@ final class NowPlayingController: ObservableObject, MediaControllerProtocol {
         }
 
         if let artworkDataString = payload.artworkData {
-            newPlaybackState.artwork = Data(
-                base64Encoded: artworkDataString.trimmingCharacters(in: .whitespacesAndNewlines)
-            )
+            // An explicit (possibly empty) artwork payload replaces the current artwork.
+            let trimmed = artworkDataString.trimmingCharacters(in: .whitespacesAndNewlines)
+            newPlaybackState.artwork = trimmed.isEmpty ? nil : Data(base64Encoded: trimmed)
         } else if !diff {
             newPlaybackState.artwork = nil
+        } else {
+            // Diff payload without artwork: keep the existing artwork unless the track itself changed.
+            let trackChanged = newPlaybackState.title != self.playbackState.title
+                || newPlaybackState.artist != self.playbackState.artist
+                || newPlaybackState.album != self.playbackState.album
+            newPlaybackState.artwork = trackChanged ? nil : self.playbackState.artwork
         }
 
         if let dateString = payload.timestamp,
@@ -350,8 +367,10 @@ struct NowPlayingPayload: Codable {
 actor JSONLinesPipeHandler {
     private let pipe: Pipe
     private let fileHandle: FileHandle
-    private var buffer = ""
-    
+    private var buffer = Data()
+    private var pendingContinuation: CheckedContinuation<Data, Error>?
+    private var isClosed = false
+
     init() {
         self.pipe = Pipe()
         self.fileHandle = pipe.fileHandleForReading
@@ -375,48 +394,58 @@ actor JSONLinesPipeHandler {
         while true {
             let data = try await readData()
             guard !data.isEmpty else { break }
-            
-            if let chunk = String(data: data, encoding: .utf8) {
-                buffer.append(chunk)
-                
-                while let range = buffer.range(of: "\n") {
-                    let line = String(buffer[..<range.lowerBound])
-                    buffer = String(buffer[range.upperBound...])
-                    
-                    if !line.isEmpty {
-                        await processJSONLine(line, as: type, onLine: onLine)
-                    }
+
+            // Accumulate raw bytes and split on the newline byte *before* decoding,
+            // so multi-byte UTF-8 sequences split across pipe reads stay intact.
+            buffer.append(data)
+
+            while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+                let line = Data(buffer[buffer.startIndex..<newlineIndex])
+                buffer.removeSubrange(buffer.startIndex...newlineIndex)
+
+                if !line.isEmpty {
+                    await processJSONLine(line, as: type, onLine: onLine)
                 }
             }
         }
     }
-    
-    private func processJSONLine<T: Decodable>(_ line: String, as type: T.Type, onLine: @escaping (T) async -> Void) async {
-        guard let data = line.data(using: .utf8) else {
-            return
-        }
+
+    private func processJSONLine<T: Decodable>(_ lineData: Data, as type: T.Type, onLine: @escaping (T) async -> Void) async {
         do {
-            let decodedObject = try JSONDecoder().decode(T.self, from: data)
+            let decodedObject = try JSONDecoder().decode(T.self, from: lineData)
             await onLine(decodedObject)
         } catch {
             // Ignore lines that can't be decoded
         }
     }
-    
+
     private func readData() async throws -> Data {
+        if isClosed { return Data() }
         return try await withCheckedThrowingContinuation { continuation in
-            
-            fileHandle.readabilityHandler = { handle in
+            pendingContinuation = continuation
+
+            fileHandle.readabilityHandler = { [weak self] handle in
                 let data = handle.availableData
                 handle.readabilityHandler = nil
-                continuation.resume(returning: data)
+                Task { await self?.resumePending(with: data) }
             }
         }
     }
-    
+
+    /// Resumes the outstanding read (if any) exactly once.
+    private func resumePending(with data: Data) {
+        guard let continuation = pendingContinuation else { return }
+        pendingContinuation = nil
+        continuation.resume(returning: data)
+    }
+
     func close() async {
+        guard !isClosed else { return }
+        isClosed = true
+        fileHandle.readabilityHandler = nil
+        // Unblock any reader still waiting so its continuation is never leaked.
+        resumePending(with: Data())
         do {
-            fileHandle.readabilityHandler = nil
             try fileHandle.close()
             try pipe.fileHandleForWriting.close()
         } catch {

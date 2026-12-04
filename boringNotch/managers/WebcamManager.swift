@@ -10,30 +10,15 @@ import SwiftUI
 class WebcamManager: NSObject, ObservableObject {
     static let shared = WebcamManager()
     
-    @Published var previewLayer: AVCaptureVideoPreviewLayer? {
-        didSet {
-            objectWillChange.send()
-        }
-    }
+    // `@Published` already fires `objectWillChange`; don't send it a second time manually.
+    @Published var previewLayer: AVCaptureVideoPreviewLayer?
     
     private var captureSession: AVCaptureSession?
-    @Published var isSessionRunning: Bool = false {
-        didSet {
-            objectWillChange.send()
-        }
-    }
+    @Published var isSessionRunning: Bool = false
     
-    @Published var authorizationStatus: AVAuthorizationStatus = .notDetermined {
-        didSet {
-            objectWillChange.send()
-        }
-    }
+    @Published var authorizationStatus: AVAuthorizationStatus = .notDetermined
     
-    @Published var cameraAvailable: Bool = false {
-        didSet {
-            objectWillChange.send()
-        }
-    }
+    @Published var cameraAvailable: Bool = false
 
     private let sessionQueue = DispatchQueue(label: "BoringNotch.WebcamManager.SessionQueue", qos: .userInitiated)
     
@@ -171,14 +156,16 @@ class WebcamManager: NSObject, ObservableObject {
                 }
                 
                 session.beginConfiguration()
-                session.sessionPreset = .high
-                session.addInput(videoInput)
-                
-                let videoOutput = AVCaptureVideoDataOutput()
-                videoOutput.setSampleBufferDelegate(nil, queue: nil)
-                if session.canAddOutput(videoOutput) {
-                    session.addOutput(videoOutput)
+                // The preview is small, so a lighter preset is plenty (and cheaper on CPU/GPU/power).
+                // The preview layer is driven directly by the session; no video data output is needed.
+                if session.canSetSessionPreset(.vga640x480) {
+                    session.sessionPreset = .vga640x480
+                } else if session.canSetSessionPreset(.medium) {
+                    session.sessionPreset = .medium
+                } else if session.canSetSessionPreset(.low) {
+                    session.sessionPreset = .low
                 }
+                session.addInput(videoInput)
                 session.commitConfiguration()
                 
                 self.captureSession = session

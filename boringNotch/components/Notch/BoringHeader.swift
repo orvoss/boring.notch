@@ -174,7 +174,7 @@ struct BoringHeader: View {
                                 .frame(width: 280)
                             }
                             .onChange(of: showForkUpdatePopover) { _, isPresented in
-                                vm.isBatteryPopoverActive = isPresented || showUpstreamPopover
+                                vm.isUpdatePopoverActive = isPresented || showUpstreamPopover
                             }
                         }
                         if Defaults[.enableUpstreamUpdateCheck] && upstreamManager.hasUpdates {
@@ -248,7 +248,7 @@ struct BoringHeader: View {
                                 .frame(width: 280)
                             }
                             .onChange(of: showUpstreamPopover) { _, isPresented in
-                                vm.isBatteryPopoverActive = isPresented || showForkUpdatePopover
+                                vm.isUpdatePopoverActive = isPresented || showForkUpdatePopover
                             }
                         }
                         if Defaults[.settingsIconInNotch] {

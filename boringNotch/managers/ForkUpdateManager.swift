@@ -154,7 +154,10 @@ final class ForkUpdateManager: ObservableObject {
     }
 
     private init() {
+        // Defaults.publisher emits the current value immediately; drop it so the
+        // launch-time check below is the only one.
         defaultsCancellable = Defaults.publisher(.enableForkAutoUpdates)
+            .dropFirst()
             .sink { [weak self] change in
                 Task { @MainActor in
                     guard let self else { return }
@@ -252,8 +255,8 @@ final class ForkUpdateManager: ObservableObject {
             return
         }
 
-        guard let downloadURL = URL(string: manifest.downloadURL) else {
-            status = .failed("Invalid update download URL")
+        guard let downloadURL = ForkDownloadPolicy.validatedDownloadURL(manifest.downloadURL) else {
+            status = .failed("Update download URL is not a trusted GitHub release URL")
             return
         }
 
@@ -278,8 +281,17 @@ final class ForkUpdateManager: ObservableObject {
                 self.status = .installing
                 let expectedBundleID = Bundle.main.bundleIdentifier
                 let expectedSHA256 = manifest.sha256
+                let expectedSize = manifest.sizeBytes
 
-                let extractedAppURL = try await Task.detached(priority: .userInitiated) {
+                let extractWork = Task.detached(priority: .userInitiated) { () throws -> URL in
+                    if let expectedSize, expectedSize > 0 {
+                        let attrs = try FileManager.default.attributesOfItem(atPath: zipURL.path)
+                        let actualSize = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+                        guard actualSize == expectedSize else {
+                            throw ForkUpdateError.sizeMismatch(expected: expectedSize, actual: actualSize)
+                        }
+                    }
+
                     let actualHash = try Self.sha256Hex(of: zipURL)
                     guard actualHash.caseInsensitiveCompare(expectedSHA256) == .orderedSame else {
                         throw ForkUpdateError.checksumMismatch
@@ -312,7 +324,13 @@ final class ForkUpdateManager: ObservableObject {
                     // Best-effort clear quarantine on extracted bundle
                     _ = try? Self.runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", appURL.path])
                     return appURL
-                }.value
+                }
+                // Detached tasks don't inherit cancellation; forward it so runProcess can terminate ditto.
+                let extractedAppURL = try await withTaskCancellationHandler {
+                    try await extractWork.value
+                } onCancel: {
+                    extractWork.cancel()
+                }
 
                 try Task.checkCancellation()
 
@@ -432,15 +450,59 @@ final class ForkUpdateManager: ObservableObject {
         process.executableURL = URL(fileURLWithPath: launchPath)
         process.arguments = arguments
 
+        let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
+        process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
 
-        try process.run()
-        process.waitUntilExit()
+        // Drain both pipes concurrently while the process runs so a full pipe
+        // buffer (~64KB) can never block the child and deadlock waitUntilExit.
+        let stderrBuffer = LockedDataBuffer()
+        let drainGroup = DispatchGroup()
+        for (pipe, buffer) in [(stdoutPipe, nil), (stderrPipe, stderrBuffer)] as [(Pipe, LockedDataBuffer?)] {
+            drainGroup.enter()
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    drainGroup.leave()
+                } else {
+                    buffer?.append(data)
+                }
+            }
+        }
 
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrText = String(data: stderrData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exitSemaphore.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            throw error
+        }
+
+        var wasCancelled = false
+        while exitSemaphore.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+            if Task.isCancelled, !wasCancelled {
+                wasCancelled = true
+                process.terminate()
+            }
+        }
+
+        // Give the pipes a moment to hit EOF; a stray grandchild holding them open must not hang us.
+        if drainGroup.wait(timeout: .now() + 2) == .timedOut {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+        }
+
+        if wasCancelled || Task.isCancelled {
+            throw CancellationError()
+        }
+
+        let stderrText = String(data: stderrBuffer.snapshot(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         guard process.terminationStatus == 0 else {
             throw ForkUpdateError.processFailed(
@@ -471,8 +533,16 @@ final class ForkUpdateManager: ObservableObject {
           i=$((i + 1))
         done
 
+        # Never swap the bundle out from under a still-running app.
+        if kill -0 "$PID" 2>/dev/null; then
+          echo "apply_update: old process $PID still running after timeout; aborting update" >&2
+          rm -rf "$STAGING_DIR"
+          exit 2
+        fi
+
         if [ -e "$TARGET_APP" ]; then
           if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+            echo "apply_update: could not move $TARGET_APP aside" >&2
             rm -rf "$STAGING_DIR"
             exit 1
           fi
@@ -481,6 +551,7 @@ final class ForkUpdateManager: ObservableObject {
         if mv "$NEW_APP" "$TARGET_APP"; then
           rm -rf "$BACKUP_APP"
         else
+          echo "apply_update: could not move new app into place; restoring backup" >&2
           if [ -e "$BACKUP_APP" ]; then
             mv "$BACKUP_APP" "$TARGET_APP"
           fi
@@ -508,9 +579,70 @@ final class ForkUpdateManager: ObservableObject {
         ]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        // Keep helper diagnostics (outside the staging dir, which the script removes).
+        let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("boringNotch-apply-update.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        if let logHandle = try? FileHandle(forWritingTo: logURL) {
+            _ = try? logHandle.seekToEnd()
+            process.standardError = logHandle
+        } else {
+            process.standardError = FileHandle.nullDevice
+        }
 
         try process.run()
+    }
+}
+
+/// Thread-safe accumulator for process output drained from a pipe.
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+}
+
+/// Restricts update downloads to HTTPS GitHub release hosts for this fork.
+private enum ForkDownloadPolicy {
+    static let trustedHosts: Set<String> = [
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com"
+    ]
+
+    /// Returns the URL only if it is https, on a trusted host, and (for github.com) under the fork repo.
+    static func validatedDownloadURL(_ string: String) -> URL? {
+        guard let url = URL(string: string),
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              trustedHosts.contains(host)
+        else { return nil }
+
+        if host == "github.com" {
+            let repoPrefix = "/orvoss/boring.notch/"  // must match ForkUpdateManager.repo
+            guard url.path.lowercased().hasPrefix(repoPrefix) else { return nil }
+        }
+        return url
+    }
+
+    /// Redirect targets (e.g. objects.githubusercontent.com signed URLs) must stay on trusted HTTPS hosts.
+    static func isTrustedRedirectTarget(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased()
+        else { return false }
+        return trustedHosts.contains(host)
     }
 }
 
@@ -518,6 +650,8 @@ private enum ForkUpdateError: LocalizedError {
     case invalidURL
     case networkError(String)
     case checksumMismatch
+    case sizeMismatch(expected: Int64, actual: Int64)
+    case untrustedRedirect(String)
     case missingAppBundle
     case invalidAppBundle
     case bundleIdentifierMismatch(expected: String, actual: String)
@@ -531,6 +665,10 @@ private enum ForkUpdateError: LocalizedError {
             return detail
         case .checksumMismatch:
             return "Downloaded update failed SHA-256 verification"
+        case .sizeMismatch(let expected, let actual):
+            return "Downloaded update size mismatch (expected \(expected) bytes, got \(actual))"
+        case .untrustedRedirect(let host):
+            return "Update download was redirected to an untrusted host (\(host))"
         case .missingAppBundle:
             return "Update archive did not contain an app bundle"
         case .invalidAppBundle:
@@ -550,6 +688,13 @@ private final class ForkDownloadDelegate: NSObject, URLSessionDownloadDelegate, 
     private var continuation: CheckedContinuation<Void, Error>?
     private var didMoveFile = false
     private var moveError: Error?
+    private var lastReportedFraction: Double = -1
+    private var lastReportedAt: Date = .distantPast
+    private var _redirectError: Error?
+    var redirectError: Error? {
+        get { lock.lock(); defer { lock.unlock() }; return _redirectError }
+        set { lock.lock(); _redirectError = newValue; lock.unlock() }
+    }
 
     init(destinationURL: URL, onProgress: @escaping @Sendable (Double) -> Void) {
         self.destinationURL = destinationURL
@@ -585,7 +730,40 @@ private final class ForkDownloadDelegate: NSObject, URLSessionDownloadDelegate, 
     ) {
         guard totalBytesExpectedToWrite > 0 else { return }
         let fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
-        onProgress(fraction)
+        let isComplete = totalBytesWritten >= totalBytesExpectedToWrite
+
+        // Throttle: publish only on >= 1% change, >= 100ms elapsed, or completion.
+        let now = Date()
+        lock.lock()
+        let shouldReport = isComplete
+            || fraction - lastReportedFraction >= 0.01
+            || now.timeIntervalSince(lastReportedAt) >= 0.1
+        if shouldReport {
+            lastReportedFraction = fraction
+            lastReportedAt = now
+        }
+        lock.unlock()
+
+        if shouldReport {
+            onProgress(fraction)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        // Only follow redirects that stay on trusted HTTPS GitHub hosts.
+        guard let url = request.url, ForkDownloadPolicy.isTrustedRedirectTarget(url) else {
+            redirectError = ForkUpdateError.untrustedRedirect(request.url?.host ?? "unknown")
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(request)
     }
 
     func urlSession(
@@ -613,6 +791,11 @@ private final class ForkDownloadDelegate: NSObject, URLSessionDownloadDelegate, 
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
+        if let redirectError {
+            finish(with: .failure(redirectError))
+            return
+        }
+
         if let error {
             finish(with: .failure(error))
             return

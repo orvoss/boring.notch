@@ -102,8 +102,19 @@ class BoringNotchXPCHelper: NSObject, BoringNotchXPCHelperProtocol {
     // MARK: - Screen Brightness (moved from client app into helper)
 
     @objc func isScreenBrightnessAvailable(with reply: @escaping (Bool) -> Void) {
+        let displayID = CGMainDisplayID()
         var b: Float = 0
-        reply(displayServicesGetBrightness(displayID: CGMainDisplayID(), out: &b) || ioServiceFor(displayID: CGMainDisplayID()) != nil)
+        if displayServicesGetBrightness(displayID: displayID, out: &b) {
+            reply(true)
+            return
+        }
+        // Only probing for availability: release the retained io_service_t so IOKit ports aren't leaked.
+        if let io = ioServiceFor(displayID: displayID) {
+            defer { IOObjectRelease(io) }
+            reply(true)
+            return
+        }
+        reply(false)
     }
 
     @objc func currentScreenBrightness(with reply: @escaping (NSNumber?) -> Void) {

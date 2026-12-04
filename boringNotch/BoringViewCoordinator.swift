@@ -177,32 +177,31 @@ class BoringViewCoordinator: ObservableObject {
     
     @objc func sneakPeekEvent(_ notification: Notification) {
         let decoder = JSONDecoder()
-        if let decodedData = try? decoder.decode(
-            SharedSneakPeek.self, from: notification.userInfo?.first?.value as! Data)
-        {
-            let contentType =
-                decodedData.type == "brightness"
-                ? SneakContentType.brightness
-                : decodedData.type == "volume"
-                    ? SneakContentType.volume
-                    : decodedData.type == "backlight"
-                        ? SneakContentType.backlight
-                        : decodedData.type == "mic"
-                            ? SneakContentType.mic : SneakContentType.brightness
-
-            let formatter = NumberFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.numberStyle = .decimal
-            let value = CGFloat((formatter.number(from: decodedData.value) ?? 0.0).floatValue)
-            let icon = decodedData.icon
-
-            print("Decoded: \(decodedData), Parsed value: \(value)")
-
-            toggleSneakPeek(status: decodedData.show, type: contentType, value: value, icon: icon)
-
-        } else {
+        guard let payload = notification.userInfo?.first?.value as? Data,
+              let decodedData = try? decoder.decode(SharedSneakPeek.self, from: payload)
+        else {
             print("Failed to decode JSON data")
+            return
         }
+        let contentType =
+            decodedData.type == "brightness"
+            ? SneakContentType.brightness
+            : decodedData.type == "volume"
+                ? SneakContentType.volume
+                : decodedData.type == "backlight"
+                    ? SneakContentType.backlight
+                    : decodedData.type == "mic"
+                        ? SneakContentType.mic : SneakContentType.brightness
+
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        let value = CGFloat((formatter.number(from: decodedData.value) ?? 0.0).floatValue)
+        let icon = decodedData.icon
+
+        print("Decoded: \(decodedData), Parsed value: \(value)")
+
+        toggleSneakPeek(status: decodedData.show, type: contentType, value: value, icon: icon)
     }
 
     func toggleSneakPeek(
@@ -218,10 +217,12 @@ class BoringViewCoordinator: ObservableObject {
         }
         Task { @MainActor in
             withAnimation(.smooth) {
-                self.sneakPeek.show = status
-                self.sneakPeek.type = type
-                self.sneakPeek.value = value
-                self.sneakPeek.icon = icon
+                self.sneakPeek = .init(
+                    show: status,
+                    type: type,
+                    value: value,
+                    icon: icon
+                )
             }
         }
 
@@ -267,10 +268,12 @@ class BoringViewCoordinator: ObservableObject {
     ) {
         Task { @MainActor in
             withAnimation(.smooth) {
-                self.expandingView.show = status
-                self.expandingView.type = type
-                self.expandingView.value = value
-                self.expandingView.browser = browser
+                self.expandingView = ExpandedItem(
+                    show: status,
+                    type: type,
+                    value: value,
+                    browser: browser
+                )
             }
         }
     }

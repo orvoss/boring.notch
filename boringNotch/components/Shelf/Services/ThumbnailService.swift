@@ -13,7 +13,15 @@ import UniformTypeIdentifiers
 actor ThumbnailService {
     static let shared = ThumbnailService()
 
-    private var cache: [String: NSImage] = [:]
+    /// Bounded, memory-pressure-aware cache (NSCache evicts automatically).
+    private let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 100
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+    /// Cache keys per file path, so entries for a file can be removed (NSCache can't be enumerated).
+    private var cachedKeysByPath: [String: Set<String>] = [:]
     private var pendingRequests: [String: Task<NSImage?, Never>] = [:]
     private let thumbnailGenerator = QLThumbnailGenerator.shared
 
@@ -22,7 +30,7 @@ actor ThumbnailService {
     func thumbnail(for url: URL, size: CGSize) async -> NSImage? {
         let cacheKey = "\(url.path)_\(size.width)x\(size.height)"
         
-        if let cached = cache[cacheKey] {
+        if let cached = cache.object(forKey: cacheKey as NSString) {
             return cached
         }
         
@@ -33,7 +41,10 @@ actor ThumbnailService {
         let task = Task<NSImage?, Never> {
             let thumbnail = await generateQuickLookThumbnail(for: url, size: size)
             if let thumbnail = thumbnail {
-                cache[cacheKey] = thumbnail
+                // Approximate decoded size (RGBA) as the eviction cost.
+                let cost = Int(thumbnail.size.width * thumbnail.size.height * 4)
+                cache.setObject(thumbnail, forKey: cacheKey as NSString, cost: cost)
+                cachedKeysByPath[url.path, default: []].insert(cacheKey)
             }
             pendingRequests[cacheKey] = nil
             return thumbnail
@@ -44,11 +55,17 @@ actor ThumbnailService {
     }
     
     func clearCache() {
-        cache.removeAll()
+        cache.removeAllObjects()
+        cachedKeysByPath.removeAll()
     }
     
     func clearCache(for url: URL) {
-        cache = cache.filter { !$0.key.starts(with: url.path) }
+        for path in Array(cachedKeysByPath.keys) where path.hasPrefix(url.path) {
+            for key in cachedKeysByPath[path] ?? [] {
+                cache.removeObject(forKey: key as NSString)
+            }
+            cachedKeysByPath[path] = nil
+        }
     }
     
     // MARK: - Private Methods

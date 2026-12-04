@@ -10,6 +10,7 @@ import SwiftUI
 struct AIUsageView: View {
     @ObservedObject var manager = AIUsageManager.shared
     @Default(.aiUsageShowRemaining) var showRemaining
+    @Default(.aiUsageAlertThresholds) var alertThresholds
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
@@ -22,6 +23,8 @@ struct AIUsageView: View {
                     unconfiguredState
                 } else if manager.providers.isEmpty {
                     emptyProvidersState
+                } else if manager.displayedProviders.isEmpty {
+                    allHiddenState
                 } else {
                     providerList(now: context.date)
                 }
@@ -31,9 +34,8 @@ struct AIUsageView: View {
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
-            if manager.providers.isEmpty && !manager.isLoading {
-                manager.refresh()
-            }
+            // Background polling is paused while nothing is visible; catch up when the tab opens.
+            manager.refreshIfStale(tabOpening: true)
         }
     }
 
@@ -57,7 +59,17 @@ struct AIUsageView: View {
                     .foregroundStyle(.white.opacity(0.42))
             }
 
-            if let err = manager.errorMessage, !manager.providers.isEmpty {
+            if manager.isStale && !manager.providers.isEmpty {
+                HStack(spacing: 3) {
+                    Image(systemName: "clock.badge.exclamationmark")
+                        .font(.system(size: 9, weight: .semibold))
+                    Text("STALE")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Color(red: 0.90, green: 0.75, blue: 0.48))
+                .help("Showing last known data. " + (manager.lastError ?? "Refresh failed."))
+            } else if let err = manager.errorMessage, !manager.providers.isEmpty {
                 HStack(spacing: 3) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 9, weight: .semibold))
@@ -70,6 +82,30 @@ struct AIUsageView: View {
             }
 
             Spacer()
+
+            if manager.hiddenProviderCount > 0 {
+                Button {
+                    manager.showHidden.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: manager.showHidden ? "eye.fill" : "eye.slash")
+                            .font(.system(size: 9.5, weight: .medium))
+                        Text("\(manager.hiddenProviderCount)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    }
+                    .foregroundStyle(.white.opacity(manager.showHidden ? 0.95 : 0.65))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.white.opacity(manager.showHidden ? 0.18 : 0.1))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(manager.showHidden
+                      ? "Hide hidden accounts"
+                      : "Show Hidden (\(manager.hiddenProviderCount))")
+            }
 
             Button {
                 showRemaining.toggle()
@@ -114,7 +150,7 @@ struct AIUsageView: View {
         if !manager.hasAnyConfiguredSource || (manager.errorMessage != nil && manager.providers.isEmpty) {
             return Color(red: 0.88, green: 0.42, blue: 0.46)
         }
-        if manager.errorMessage != nil {
+        if manager.errorMessage != nil || manager.isStale {
             return Color(red: 0.90, green: 0.75, blue: 0.48)
         }
         if let maxUsed = manager.highlightedProvider?.criticalUsedPercent {
@@ -126,14 +162,64 @@ struct AIUsageView: View {
     // MARK: - Provider Rows
 
     private func providerList(now: Date) -> some View {
-        ScrollView(.vertical, showsIndicators: false) {
+        let displayed = manager.displayedProviders
+        let hidden = manager.hiddenProviderIDs
+        return ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 6) {
-                ForEach(manager.providers) { provider in
-                    OmarchyProviderUsageRow(provider: provider, showRemaining: showRemaining, now: now)
+                ForEach(Array(displayed.enumerated()), id: \.element.id) { index, provider in
+                    let threshold = AIUsageManager.alertThreshold(for: provider.id, in: alertThresholds)
+                    OmarchyProviderUsageRow(
+                        provider: provider,
+                        showRemaining: showRemaining,
+                        now: now,
+                        isHidden: hidden.contains(provider.id),
+                        isPinned: manager.isPinned(id: provider.id),
+                        alertThreshold: threshold,
+                        alertExceeded: AIUsageManager.isAlertExceeded(provider, thresholds: alertThresholds),
+                        canMoveUp: index > 0,
+                        canMoveDown: index < displayed.count - 1
+                    )
                 }
             }
             .padding(.bottom, 2)
         }
+    }
+
+    private var allHiddenState: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "eye.slash")
+                .font(.system(size: 16))
+                .foregroundStyle(.white.opacity(0.55))
+
+            Text("ALL ACCOUNTS HIDDEN")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.85))
+
+            Spacer()
+
+            Button("SHOW HIDDEN (\(manager.hiddenProviderCount))") {
+                manager.showHidden = true
+            }
+            .font(.system(size: 10, weight: .bold, design: .monospaced))
+            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(Color.white.opacity(0.12))
+            )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                )
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Empty / Loading States
@@ -305,11 +391,28 @@ private struct OmarchyProviderUsageRow: View {
     let provider: AIProviderUsage
     let showRemaining: Bool
     let now: Date
+    var isHidden: Bool = false
+    var isPinned: Bool = false
+    var alertThreshold: Double = AIUsageManager.defaultAlertThreshold
+    var alertExceeded: Bool = false
+    var canMoveUp: Bool = false
+    var canMoveDown: Bool = false
 
     private var accent: Color { provider.kind.accentColor }
 
-    private var mainWindow: AIUsageWindow? { provider.primary ?? provider.secondary }
-    private var subWindow: AIUsageWindow? { provider.primary != nil ? provider.secondary : nil }
+    private static let alertColor = Color(red: 0.88, green: 0.42, blue: 0.46)
+    private static let warnColor = Color(red: 0.90, green: 0.75, blue: 0.48)
+
+    private static let thresholdChoices: [Double] = [0, 50, 60, 70, 80, 90, 95]
+
+    /// Every populated window, in order, with the label to use when it carries no tag of its own.
+    private var windows: [(window: AIUsageWindow, fallbackTag: String)] {
+        var result: [(window: AIUsageWindow, fallbackTag: String)] = []
+        if let primary = provider.primary { result.append((primary, "5h")) }
+        if let secondary = provider.secondary { result.append((secondary, "7d")) }
+        if let tertiary = provider.tertiary { result.append((tertiary, "3rd")) }
+        return result
+    }
 
     private func display(_ w: AIUsageWindow) -> Double {
         showRemaining ? w.remainingPercent : w.clampedUsedPercent
@@ -329,6 +432,10 @@ private struct OmarchyProviderUsageRow: View {
         var lines: [String] = [provider.kind.displayName]
         if let email = provider.accountEmail, !email.isEmpty { lines.append("Account: \(email)") }
         if let plan = provider.planLabel, !plan.isEmpty { lines.append("Plan: \(plan)") }
+        if provider.isStale { lines.append("Showing last known data (latest refresh failed)") }
+        if alertThreshold > 0 {
+            lines.append("Alert at \(Int(alertThreshold))% used" + (alertExceeded ? " — exceeded" : ""))
+        }
         func describe(_ fallbackLabel: String, _ w: AIUsageWindow?) {
             guard let w else { return }
             let tag = w.windowTag ?? fallbackLabel
@@ -340,8 +447,13 @@ private struct OmarchyProviderUsageRow: View {
         describe("Secondary", provider.secondary)
         describe("Tertiary", provider.tertiary)
         if let cost = provider.cost?.formattedSummary { lines.append("Cost: \(cost)") }
+        if let note = provider.statusNote { lines.append(note) }
         if let err = provider.errorMessage { lines.append("Error: \(err)") }
         return lines.joined(separator: "\n")
+    }
+
+    private func thresholdLabel(_ value: Double) -> String {
+        value <= 0 ? "Off" : "\(Int(value))%"
     }
 
     var body: some View {
@@ -354,16 +466,39 @@ private struct OmarchyProviderUsageRow: View {
                         RoundedRectangle(cornerRadius: 5)
                             .stroke(accent.opacity(0.36), lineWidth: 1)
                     )
-                AIProviderLogoView(kind: provider.kind, size: 15)
+                AIProviderLogoView(
+                    kind: provider.kind,
+                    size: 15,
+                    showsAlertDot: alertExceeded,
+                    dimmed: provider.isStale
+                )
             }
             .frame(width: 28, height: 28)
 
             // Provider + account label
             VStack(alignment: .leading, spacing: 2) {
-                Text(provider.kind.displayName)
-                    .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.95))
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(provider.kind.displayName)
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.95))
+                        .lineLimit(1)
+
+                    if provider.isStale {
+                        Image(systemName: "clock.badge.exclamationmark")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(Self.warnColor)
+                    }
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                    if isHidden {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                }
 
                 if let subtitle = accountSubtitle {
                     Text(subtitle)
@@ -375,12 +510,14 @@ private struct OmarchyProviderUsageRow: View {
             }
             .frame(width: 116, alignment: .leading)
 
-            if let main = mainWindow {
+            if !windows.isEmpty {
                 VStack(spacing: 5) {
-                    windowRow(main, fallbackTag: "5h", tint: accent)
-
-                    if let secondary = subWindow {
-                        windowRow(secondary, fallbackTag: "7d", tint: accent.opacity(0.82))
+                    ForEach(Array(windows.enumerated()), id: \.offset) { index, entry in
+                        windowRow(
+                            entry.window,
+                            fallbackTag: entry.fallbackTag,
+                            tint: accent.opacity(1.0 - 0.18 * Double(index))
+                        )
                     }
 
                     if let footer = footerSummary {
@@ -398,9 +535,13 @@ private struct OmarchyProviderUsageRow: View {
                     .lineLimit(1)
                 Spacer()
             } else {
-                Text(provider.errorMessage ?? "UNAVAILABLE")
+                Text(provider.errorMessage ?? provider.statusNote ?? "UNAVAILABLE")
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color(red: 0.90, green: 0.75, blue: 0.48))
+                    .foregroundStyle(
+                        provider.errorMessage == nil && provider.statusNote != nil
+                            ? Color.white.opacity(0.55)
+                            : Self.warnColor
+                    )
                     .lineLimit(1)
                 Spacer()
             }
@@ -409,13 +550,54 @@ private struct OmarchyProviderUsageRow: View {
         .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(Color.white.opacity(0.04))
+                .fill(alertExceeded ? Self.alertColor.opacity(0.08) : Color.white.opacity(0.04))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        .stroke(
+                            alertExceeded ? Self.alertColor.opacity(0.55) : Color.white.opacity(0.08),
+                            lineWidth: 1
+                        )
                 )
         )
+        .opacity(isHidden ? 0.5 : 1)
         .help(tooltip)
+        .contextMenu {
+            let manager = AIUsageManager.shared
+
+            Button(isHidden ? "Unhide" : "Hide") {
+                manager.toggleHidden(id: provider.id)
+            }
+            Button(isPinned ? "Unpin From Closed Notch" : "Pin to Closed Notch") {
+                manager.togglePinned(id: provider.id)
+            }
+
+            Divider()
+
+            Button("Move Up") {
+                manager.moveProvider(id: provider.id, by: -1)
+            }
+            .disabled(!canMoveUp)
+            Button("Move Down") {
+                manager.moveProvider(id: provider.id, by: 1)
+            }
+            .disabled(!canMoveDown)
+
+            Divider()
+
+            Menu("Alert Threshold (\(thresholdLabel(alertThreshold)))") {
+                ForEach(Self.thresholdChoices, id: \.self) { choice in
+                    Button {
+                        manager.setAlertThreshold(choice, for: provider.id)
+                    } label: {
+                        if choice == alertThreshold {
+                            Label(thresholdLabel(choice), systemImage: "checkmark")
+                        } else {
+                            Text(thresholdLabel(choice))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func windowRow(_ window: AIUsageWindow, fallbackTag: String, tint: Color) -> some View {
@@ -459,10 +641,6 @@ private struct OmarchyProviderUsageRow: View {
 
     private var footerSummary: String? {
         var parts: [String] = []
-        if let tertiary = provider.tertiary {
-            let tag = tertiary.windowTag ?? "3rd"
-            parts.append("\(tag) \(Int(display(tertiary).rounded()))%")
-        }
         if let costSummary = provider.cost?.formattedSummary {
             parts.append(costSummary)
         }
@@ -516,9 +694,15 @@ struct OmarchyBarMeter: View {
 
 struct AIUsageClosedNotchView: View {
     @EnvironmentObject var vm: BoringViewModel
-    @ObservedObject var manager = AIUsageManager.shared
+    // Observes only the lightweight closed-notch snapshot, not the whole manager.
+    @ObservedObject var state = AIUsageManager.shared.closedNotchState
     @Default(.aiUsageShowRemaining) var showRemaining
     @Default(.aiUsageClosedNotchStyle) var style
+    @Default(.aiUsagePinnedProvider) var pinnedProvider
+    @Default(.aiUsageClosedNotchMinPercent) var minPercent
+    @Default(.aiUsageAlertThresholds) var alertThresholds
+
+    private static let warnColor = Color(red: 0.90, green: 0.75, blue: 0.48)
 
     var body: some View {
         switch style {
@@ -529,11 +713,32 @@ struct AIUsageClosedNotchView: View {
         }
     }
 
+    private func isAlert(_ provider: AIProviderUsage) -> Bool {
+        AIUsageManager.isAlertExceeded(provider, thresholds: alertThresholds)
+    }
+
+    /// Small amber dot shown when the data is stale or the last refresh reported an error.
+    @ViewBuilder
+    private var statusBadge: some View {
+        if state.isStale || state.hasError {
+            Circle()
+                .fill(Self.warnColor)
+                .frame(width: 4.5, height: 4.5)
+                .help(state.isStale ? "AI usage data is stale" : "AI usage refresh reported an error")
+        }
+    }
+
     // MARK: - All-Accounts Bar (Under Notch)
 
     @ViewBuilder
     private var allAccountsBarView: some View {
-        let items = Array(manager.closedNotchProviders.prefix(4))
+        let allItems = AIUsageManager.closedNotchBarProviders(
+            valid: state.visibleProviders,
+            pinned: pinnedProvider,
+            minPercent: minPercent
+        )
+        let items = Array(allItems.prefix(4))
+        let overflow = max(0, allItems.count - items.count)
         if !items.isEmpty {
             let duplicateKinds = Set(
                 Dictionary(grouping: items, by: \.kind)
@@ -564,6 +769,26 @@ struct AIUsageClosedNotchView: View {
                             showAccountTag: duplicateKinds.contains(provider.kind)
                         )
                     }
+
+                    if overflow > 0 {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.16))
+                            .frame(width: 1, height: 11)
+                        Text("+\(overflow)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule().fill(Color.white.opacity(0.14))
+                            )
+                            .fixedSize()
+                            .help("\(overflow) more account\(overflow == 1 ? "" : "s") — open the AI Usage tab")
+                    }
+
+                    if state.isStale || state.hasError {
+                        statusBadge
+                    }
                 }
                 .padding(.horizontal, 4)
                 .padding(.top, 1)
@@ -579,7 +804,12 @@ struct AIUsageClosedNotchView: View {
         let accent = provider.kind.accentColor
 
         return HStack(spacing: 4) {
-            AIProviderLogoView(kind: provider.kind, size: 11.5)
+            AIProviderLogoView(
+                kind: provider.kind,
+                size: 11.5,
+                showsAlertDot: isAlert(provider),
+                dimmed: provider.isStale
+            )
 
             if showAccountTag, let tag = provider.compactAccountTag {
                 Text(tag)
@@ -664,7 +894,11 @@ struct AIUsageClosedNotchView: View {
 
     @ViewBuilder
     private var wingsView: some View {
-        let wingProviders = manager.closedNotchWingProviders
+        let wingProviders = AIUsageManager.closedNotchWingProviders(
+            valid: state.visibleProviders,
+            pinned: pinnedProvider,
+            minPercent: minPercent
+        )
         let wingWidth: CGFloat = 21
         let sideHeight = max(20, vm.effectiveClosedNotchHeight - 4)
         let logoSize = min(10, max(8.5, vm.effectiveClosedNotchHeight * 0.30))
@@ -688,6 +922,11 @@ struct AIUsageClosedNotchView: View {
                     .frame(width: wingWidth, height: sideHeight, alignment: .center)
             }
             .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
+            .overlay(alignment: .topLeading) {
+                statusBadge
+                    .padding(.leading, 1)
+                    .padding(.top, 2)
+            }
         } else if let provider = wingProviders.first, let window = provider.criticalWindow {
             let displayPercent = showRemaining ? window.remainingPercent : window.clampedUsedPercent
             let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
@@ -695,7 +934,12 @@ struct AIUsageClosedNotchView: View {
             HStack(spacing: 0) {
                 // Single-provider left wing: logo over compact 4-segment bar
                 VStack(spacing: 2) {
-                    AIProviderLogoView(kind: provider.kind, size: min(10.5, max(9, logoSize + 1)))
+                    AIProviderLogoView(
+                        kind: provider.kind,
+                        size: min(10.5, max(9, logoSize + 1)),
+                        showsAlertDot: isAlert(provider),
+                        dimmed: provider.isStale
+                    )
 
                     OmarchyBarMeter(
                         fraction: displayPercent / 100.0,
@@ -732,6 +976,11 @@ struct AIUsageClosedNotchView: View {
                 .frame(width: wingWidth, height: sideHeight, alignment: .center)
             }
             .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
+            .overlay(alignment: .topLeading) {
+                statusBadge
+                    .padding(.leading, 1)
+                    .padding(.top, 2)
+            }
         }
     }
 
@@ -742,7 +991,12 @@ struct AIUsageClosedNotchView: View {
             let color = AIProviderUsage.barColor(for: window.clampedUsedPercent, accent: provider.kind.accentColor)
 
             VStack(spacing: 0.5) {
-                AIProviderLogoView(kind: provider.kind, size: logoSize)
+                AIProviderLogoView(
+                    kind: provider.kind,
+                    size: logoSize,
+                    showsAlertDot: isAlert(provider),
+                    dimmed: provider.isStale
+                )
 
                 Text("\(Int(displayPercent.rounded()))%")
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))

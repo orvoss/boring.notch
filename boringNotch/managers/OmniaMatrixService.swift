@@ -22,11 +22,14 @@ enum OmniaMatrixError: LocalizedError, Sendable {
     case network(String)
     case invalidResponse(String)
     case fileTooLarge
+    case insecureHomeserver
 
     var errorDescription: String? {
         switch self {
         case .invalidURL:
             return "Invalid homeserver URL"
+        case .insecureHomeserver:
+            return "omnia needs an https:// homeserver (http:// is only allowed for localhost)"
         case .unauthorized:
             return "omnia session expired (401)"
         case .forbidden(let detail):
@@ -260,6 +263,8 @@ struct MatrixJoinedRoomSync: Sendable {
     let heroes: [String]
     let joinedMemberCount: Int?
     let invitedMemberCount: Int?
+    /// `timeline.limited`: the server dropped events between the last sync and this timeline chunk.
+    let limited: Bool
 
     nonisolated init(
         roomID: String,
@@ -272,8 +277,10 @@ struct MatrixJoinedRoomSync: Sendable {
         highlightCount: Int?,
         heroes: [String],
         joinedMemberCount: Int?,
-        invitedMemberCount: Int?
+        invitedMemberCount: Int?,
+        limited: Bool = false
     ) {
+        self.limited = limited
         self.roomID = roomID
         self.stateEvents = stateEvents
         self.timelineEvents = timelineEvents
@@ -288,25 +295,67 @@ struct MatrixJoinedRoomSync: Sendable {
     }
 }
 
+/// A pending invitation from `rooms.invite`.
+struct MatrixInviteSync: Sendable {
+    let roomID: String
+    let inviterID: String?
+    let name: String?
+    let avatarMXC: String?
+    let isDirect: Bool
+}
+
+/// One page of `/messages` (newest first).
+struct MatrixMessagesPage: Sendable {
+    let events: [MatrixRawEvent]
+    /// The token to continue paginating backwards, or `nil` at the start of the room.
+    let end: String?
+}
+
 struct MatrixSyncResponse: Sendable {
     let nextBatch: String
     let joinedRooms: [MatrixJoinedRoomSync]
     let leftRoomIDs: [String]
     let globalAccountData: [MatrixRawEvent]
     let toDeviceEvents: [MatrixRawEvent]
+    let invites: [MatrixInviteSync]
 
     nonisolated init(
         nextBatch: String,
         joinedRooms: [MatrixJoinedRoomSync],
         leftRoomIDs: [String],
         globalAccountData: [MatrixRawEvent],
-        toDeviceEvents: [MatrixRawEvent]
+        toDeviceEvents: [MatrixRawEvent],
+        invites: [MatrixInviteSync] = []
     ) {
+        self.invites = invites
         self.nextBatch = nextBatch
         self.joinedRooms = joinedRooms
         self.leftRoomIDs = leftRoomIDs
         self.globalAccountData = globalAccountData
         self.toDeviceEvents = toDeviceEvents
+    }
+}
+
+// MARK: - Upload progress
+
+/// Reports upload progress from URLSession's delegate queue.
+private final class OmniaUploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let handler: @Sendable (Double) -> Void
+
+    init(handler: @escaping @Sendable (Double) -> Void) {
+        self.handler = handler
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        handler(min(1.0, Double(totalBytesSent) / Double(totalBytesExpectedToSend)))
     }
 }
 
@@ -421,7 +470,8 @@ enum OmniaMatrixService {
     // MARK: Sync
 
     /// Bump whenever the sync filter definition changes so clients recreate their persisted filter.
-    nonisolated static let syncFilterVersion = 2
+    /// v3: timeline limit raised from 3 to 30 so short sleeps no longer silently drop messages.
+    nonisolated static let syncFilterVersion = 3
 
     nonisolated static func createSyncFilter(credentials: OmniaCredentials) async throws -> String {
         let base = try normalizedBase(credentials.homeserverURL)
@@ -431,7 +481,7 @@ enum OmniaMatrixService {
         let filter: [String: Any] = [
             "room": [
                 "timeline": [
-                    "limit": 3,
+                    "limit": 30,
                     "types": [
                         "m.room.message",
                         "m.sticker",
@@ -504,7 +554,7 @@ enum OmniaMatrixService {
             url: url,
             accessToken: credentials.accessToken
         )
-        return try parseSync(result.data)
+        return try parseSync(result.data, myUserID: credentials.userID)
     }
 
     // MARK: Account data
@@ -524,7 +574,13 @@ enum OmniaMatrixService {
             accessToken: credentials.accessToken,
             acceptStatuses: [404]
         )
-        if result.status == 404 { return nil }
+        if result.status == 404 {
+            // Only a genuine M_NOT_FOUND means "no such event". Anything else (a proxy's HTML 404, ...)
+            // must surface as an error so callers never overwrite existing data with an empty value.
+            let errcode = ((try? JSONSerialization.jsonObject(with: result.data)) as? [String: Any])?["errcode"] as? String
+            if errcode == "M_NOT_FOUND" { return nil }
+            throw OmniaMatrixError.httpStatus(404, matrixErrorDetail(result.data))
+        }
         let json = try parseObject(result.data)
         return json.mapValues { value in SendableJSONValue.from(value) }
     }
@@ -549,18 +605,120 @@ enum OmniaMatrixService {
 
     // MARK: Sending
 
+    /// Sends cleartext `m.text`; callers must never use this for encrypted rooms.
     nonisolated static func sendTextMessage(
         credentials: OmniaCredentials,
         roomID: String,
         body: String,
-        txnID: String
+        txnID: String,
+        replyToEventID: String? = nil
     ) async throws -> String {
-        try await putRoomEvent(
+        var content: [String: Any] = ["msgtype": "m.text", "body": body]
+        if let replyToEventID, !replyToEventID.isEmpty {
+            content["m.relates_to"] = [
+                "m.in_reply_to": ["event_id": replyToEventID] as [String: Any]
+            ] as [String: Any]
+        }
+        return try await putRoomEvent(
             credentials: credentials,
             roomID: roomID,
             eventType: "m.room.message",
             txnID: txnID,
-            content: ["msgtype": "m.text", "body": body]
+            content: content
+        )
+    }
+
+    /// Replaces the text of one of the user's own messages (`m.replace` with `m.new_content`).
+    nonisolated static func sendEdit(
+        credentials: OmniaCredentials,
+        roomID: String,
+        targetEventID: String,
+        newBody: String,
+        txnID: String
+    ) async throws -> String {
+        let content: [String: Any] = [
+            "msgtype": "m.text",
+            "body": "* " + newBody,
+            "m.new_content": ["msgtype": "m.text", "body": newBody] as [String: Any],
+            "m.relates_to": [
+                "rel_type": "m.replace",
+                "event_id": targetEventID
+            ] as [String: Any]
+        ]
+        return try await putRoomEvent(
+            credentials: credentials,
+            roomID: roomID,
+            eventType: "m.room.message",
+            txnID: txnID,
+            content: content
+        )
+    }
+
+    // MARK: Room membership and tags
+
+    nonisolated static func joinRoom(credentials: OmniaCredentials, roomID: String) async throws {
+        let base = try normalizedBase(credentials.homeserverURL)
+        let url = try makeURL(base, path: "/_matrix/client/v3/rooms/\(encodePathSegment(roomID))/join")
+        _ = try await send(
+            session: apiSession,
+            method: "POST",
+            url: url,
+            accessToken: credentials.accessToken,
+            jsonBody: try encodeJSON([:])
+        )
+    }
+
+    /// Leaves a joined room, or declines an invitation.
+    nonisolated static func leaveRoom(credentials: OmniaCredentials, roomID: String) async throws {
+        let base = try normalizedBase(credentials.homeserverURL)
+        let url = try makeURL(base, path: "/_matrix/client/v3/rooms/\(encodePathSegment(roomID))/leave")
+        _ = try await send(
+            session: apiSession,
+            method: "POST",
+            url: url,
+            accessToken: credentials.accessToken,
+            jsonBody: try encodeJSON([:])
+        )
+    }
+
+    /// Adds or removes a room tag such as `m.favourite` (pin).
+    nonisolated static func setRoomTag(
+        credentials: OmniaCredentials,
+        roomID: String,
+        tag: String,
+        enabled: Bool
+    ) async throws {
+        let base = try normalizedBase(credentials.homeserverURL)
+        let path = "/_matrix/client/v3/user/\(encodePathSegment(credentials.userID))/rooms/\(encodePathSegment(roomID))/tags/\(encodePathSegment(tag))"
+        let url = try makeURL(base, path: path)
+        var body: Data? = nil
+        if enabled {
+            body = try encodeJSON(["order": 0.5 as Double])
+        }
+        _ = try await send(
+            session: apiSession,
+            method: enabled ? "PUT" : "DELETE",
+            url: url,
+            accessToken: credentials.accessToken,
+            jsonBody: body
+        )
+    }
+
+    /// Sets or clears the `m.marked_unread` room account data.
+    nonisolated static func setMarkedUnread(
+        credentials: OmniaCredentials,
+        roomID: String,
+        unread: Bool
+    ) async throws {
+        let base = try normalizedBase(credentials.homeserverURL)
+        let path = "/_matrix/client/v3/user/\(encodePathSegment(credentials.userID))/rooms/\(encodePathSegment(roomID))/account_data/m.marked_unread"
+        let url = try makeURL(base, path: path)
+        _ = try await send(
+            session: apiSession,
+            method: "PUT",
+            url: url,
+            accessToken: credentials.accessToken,
+            jsonBody: try encodeJSON(["unread": unread])
         )
     }
 
@@ -665,13 +823,31 @@ enum OmniaMatrixService {
         roomID: String,
         limit: Int = 20
     ) async throws -> [MatrixRawEvent] {
+        try await fetchMessagesPage(credentials: credentials, roomID: roomID, from: nil, limit: limit).events
+    }
+
+    /// One page of `/messages?dir=b` (newest first), limited to the event types the timeline understands.
+    /// Pass the previous page's `end` token as `from` to keep paginating backwards.
+    nonisolated static func fetchMessagesPage(
+        credentials: OmniaCredentials,
+        roomID: String,
+        from: String?,
+        limit: Int = 30
+    ) async throws -> MatrixMessagesPage {
         let base = try normalizedBase(credentials.homeserverURL)
         let path = "/_matrix/client/v3/rooms/\(encodePathSegment(roomID))/messages"
-        let url = try makeURL(
-            base,
-            path: path,
-            query: [("dir", "b"), ("limit", String(min(max(limit, 1), 100)))]
-        )
+        var query: [(String, String)] = [("dir", "b"), ("limit", String(min(max(limit, 1), 100)))]
+        if let from, !from.isEmpty {
+            query.append(("from", from))
+        }
+        let filter: [String: Any] = [
+            "types": ["m.room.message", "m.sticker", "m.reaction", "m.room.redaction", "m.room.encrypted"]
+        ]
+        if let filterData = try? JSONSerialization.data(withJSONObject: filter),
+           let filterString = String(data: filterData, encoding: .utf8) {
+            query.append(("filter", filterString))
+        }
+        let url = try makeURL(base, path: path, query: query)
         let result = try await send(
             session: apiSession,
             method: "GET",
@@ -679,7 +855,8 @@ enum OmniaMatrixService {
             accessToken: credentials.accessToken
         )
         let json = try parseObject(result.data)
-        return parseEvents(json["chunk"])
+        let end = (json["end"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return MatrixMessagesPage(events: parseEvents(json["chunk"]), end: end)
     }
 
     // MARK: Media
@@ -699,11 +876,13 @@ enum OmniaMatrixService {
         return "m.file"
     }
 
+    /// `progress` receives the upload fraction (0...1) from a background queue.
     nonisolated static func uploadAndSendFile(
         credentials: OmniaCredentials,
         roomID: String,
         fileURL: URL,
-        txnID: String = UUID().uuidString
+        txnID: String = UUID().uuidString,
+        progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
         let base = try normalizedBase(credentials.homeserverURL)
 
@@ -732,7 +911,8 @@ enum OmniaMatrixService {
             url: uploadURL,
             accessToken: credentials.accessToken,
             contentType: mime,
-            uploadFile: fileURL
+            uploadFile: fileURL,
+            uploadProgress: progress
         )
         let uploadJSON = try parseObject(uploadResult.data)
         guard let contentURI = uploadJSON["content_uri"] as? String, contentURI.hasPrefix("mxc://") else {
@@ -793,6 +973,58 @@ enum OmniaMatrixService {
         return nil
     }
 
+    /// Downloads the full media file to `destination` (authenticated media v1 first, then legacy v3).
+    /// Returns `false` on any failure, when cancelled, or when the file is larger than `maxBytes`.
+    nonisolated static func downloadMediaFile(
+        credentials: OmniaCredentials,
+        mxcURL: String,
+        destination: URL,
+        maxBytes: Int64 = 200 * 1024 * 1024
+    ) async -> Bool {
+        guard let (server, mediaID) = parseMXC(mxcURL),
+              let base = try? normalizedBase(credentials.homeserverURL) else { return false }
+
+        let suffix = "\(encodePathSegment(server))/\(encodePathSegment(mediaID))"
+        let paths = [
+            "/_matrix/client/v1/media/download/\(suffix)",
+            "/_matrix/media/v3/download/\(suffix)"
+        ]
+        let fm = FileManager.default
+
+        for path in paths {
+            guard let url = try? makeURL(base, path: path) else { continue }
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+            request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
+            do {
+                let (tempURL, response) = try await uploadSession.download(for: request)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    try? fm.removeItem(at: tempURL)
+                    continue
+                }
+                let size = Int64((try? tempURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                guard size <= maxBytes else {
+                    try? fm.removeItem(at: tempURL)
+                    return false
+                }
+                try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destination.path) {
+                    try fm.removeItem(at: destination)
+                }
+                try fm.moveItem(at: tempURL, to: destination)
+                return true
+            } catch is CancellationError {
+                return false
+            } catch let error as URLError where error.code == .cancelled {
+                return false
+            } catch {
+                continue
+            }
+        }
+        return false
+    }
+
     // MARK: omnia device relay
 
     /// Returns `nil` once the item expired or belongs to another user (404).
@@ -850,6 +1082,7 @@ enum OmniaMatrixService {
         jsonBody: Data? = nil,
         contentType: String? = nil,
         uploadFile: URL? = nil,
+        uploadProgress: (@Sendable (Double) -> Void)? = nil,
         accept: String = "application/json",
         acceptStatuses: Set<Int> = []
     ) async throws -> (data: Data, status: Int) {
@@ -871,7 +1104,12 @@ enum OmniaMatrixService {
         do {
             let pair: (Data, URLResponse)
             if let uploadFile {
-                pair = try await session.upload(for: request, fromFile: uploadFile)
+                if let uploadProgress {
+                    let delegate = OmniaUploadProgressDelegate(handler: uploadProgress)
+                    pair = try await session.upload(for: request, fromFile: uploadFile, delegate: delegate)
+                } else {
+                    pair = try await session.upload(for: request, fromFile: uploadFile)
+                }
             } else {
                 pair = try await session.data(for: request)
             }
@@ -942,7 +1180,17 @@ enum OmniaMatrixService {
               let host = url.host, !host.isEmpty else {
             throw OmniaMatrixError.invalidURL
         }
+        // Access tokens and message content must never travel in cleartext to a remote host.
+        if scheme == "http" && !isLoopbackHost(host) {
+            throw OmniaMatrixError.insecureHomeserver
+        }
         return value
+    }
+
+    /// `localhost`, `127.0.0.1` and `::1` (the only hosts where plain `http://` is allowed).
+    private nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1"
     }
 
     /// `path` must already have its segments encoded with `encodePathSegment`.
@@ -985,7 +1233,7 @@ enum OmniaMatrixService {
 
     // MARK: - Private: sync parsing
 
-    private nonisolated static func parseSync(_ data: Data) throws -> MatrixSyncResponse {
+    private nonisolated static func parseSync(_ data: Data, myUserID: String) throws -> MatrixSyncResponse {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let nextBatch = root["next_batch"] as? String else {
             throw OmniaMatrixError.invalidResponse("sync")
@@ -994,6 +1242,14 @@ enum OmniaMatrixService {
         let rooms = root["rooms"] as? [String: Any]
         let join = rooms?["join"] as? [String: Any] ?? [:]
         let leave = rooms?["leave"] as? [String: Any] ?? [:]
+        let inviteRooms = rooms?["invite"] as? [String: Any] ?? [:]
+
+        var invites: [MatrixInviteSync] = []
+        for (roomID, value) in inviteRooms {
+            guard let room = value as? [String: Any] else { continue }
+            let events = parseEvents((room["invite_state"] as? [String: Any])?["events"])
+            invites.append(makeInvite(roomID: roomID, events: events, myUserID: myUserID))
+        }
 
         var joined: [MatrixJoinedRoomSync] = []
         joined.reserveCapacity(join.count)
@@ -1017,7 +1273,8 @@ enum OmniaMatrixService {
                     highlightCount: intValue(unread?["highlight_count"]),
                     heroes: heroes,
                     joinedMemberCount: intValue(summary?["m.joined_member_count"]),
-                    invitedMemberCount: intValue(summary?["m.invited_member_count"])
+                    invitedMemberCount: intValue(summary?["m.invited_member_count"]),
+                    limited: (timeline?["limited"] as? Bool) ?? false
                 )
             )
         }
@@ -1027,7 +1284,48 @@ enum OmniaMatrixService {
             joinedRooms: joined,
             leftRoomIDs: Array(leave.keys),
             globalAccountData: parseEvents((root["account_data"] as? [String: Any])?["events"]),
-            toDeviceEvents: parseEvents((root["to_device"] as? [String: Any])?["events"])
+            toDeviceEvents: parseEvents((root["to_device"] as? [String: Any])?["events"]),
+            invites: invites
+        )
+    }
+
+    /// Builds an invite from its stripped `invite_state` events.
+    private nonisolated static func makeInvite(
+        roomID: String,
+        events: [MatrixRawEvent],
+        myUserID: String
+    ) -> MatrixInviteSync {
+        var name: String?
+        var avatar: String?
+        var inviter: String?
+        var isDirect = false
+
+        for event in events {
+            switch event.type {
+            case "m.room.name":
+                if let value = event.content["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !value.isEmpty {
+                    name = value
+                }
+            case "m.room.avatar":
+                if let url = event.content["url"]?.stringValue, url.hasPrefix("mxc://") {
+                    avatar = url
+                }
+            case "m.room.member":
+                if event.stateKey == myUserID, event.content["membership"]?.stringValue == "invite" {
+                    inviter = event.sender
+                    isDirect = event.content["is_direct"]?.boolValue ?? false
+                }
+            default:
+                break
+            }
+        }
+        return MatrixInviteSync(
+            roomID: roomID,
+            inviterID: inviter,
+            name: name,
+            avatarMXC: avatar,
+            isDirect: isDirect
         )
     }
 

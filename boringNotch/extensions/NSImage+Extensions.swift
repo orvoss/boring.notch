@@ -25,8 +25,10 @@ extension NSImage {
                 return
             }
             
-            let width = cgImage.width
-            let height = cgImage.height
+            // Downsample to a tiny bitmap: averaging 256 pixels is visually equivalent
+            // to averaging full-resolution artwork, at a fraction of the cost.
+            let width = 16
+            let height = 16
             let totalPixels = width * height
             
             guard let context = CGContext(data: nil,
@@ -42,6 +44,7 @@ extension NSImage {
                 return
             }
             
+            context.interpolationQuality = .medium
             context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
             
             guard let data = context.data else {
@@ -105,6 +108,9 @@ extension NSImage {
         
     }
     
+    /// Shared across calls; creating a `CIContext` is expensive.
+    private static let sharedCIContext = CIContext(options: nil)
+    
     func getBrightness() -> CGFloat {
         guard let cgImage = self.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
             return 0
@@ -120,7 +126,7 @@ extension NSImage {
             return 0
         }
         
-        let context = CIContext(options: nil)
+        let context = NSImage.sharedCIContext
         
         var bitmap = [UInt8](repeating: 0, count: 4)
         context.render(outputImage,
@@ -158,6 +164,16 @@ extension Color {
         
         // Calculate perceived brightness using the formula: (0.299*R + 0.587*G + 0.114*B)
         let perceivedBrightness = (0.2126 * red + 0.7152 * green + 0.0722 * blue)
+        
+        // Already bright enough: never darken.
+        if perceivedBrightness >= factor {
+            return self
+        }
+        
+        // Pure (or nearly) black can't be scaled up proportionally; use a neutral gray at the target brightness.
+        if perceivedBrightness <= 0.001 {
+            return Color(red: Double(factor), green: Double(factor), blue: Double(factor), opacity: Double(alpha))
+        }
         
         let scale = factor / perceivedBrightness
         red = min(red * scale, 1.0)

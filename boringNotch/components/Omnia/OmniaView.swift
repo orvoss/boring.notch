@@ -27,6 +27,8 @@ struct OmniaView: View {
     @ObservedObject var manager = OmniaManager.shared
 
     @State private var showBridgePopover = false
+    @State private var isSearching = false
+    @State private var searchFocusToken = 0
 
     private let listWidth: CGFloat = 232
 
@@ -42,6 +44,7 @@ struct OmniaView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .background { keyboardShortcutButtons }
             .animation(.smooth, value: manager.copiedCodeFeedback)
             .onAppear {
                 manager.startIfEnabled()
@@ -49,12 +52,62 @@ struct OmniaView: View {
             .onChange(of: showBridgePopover) { _, isShown in
                 vm.setOmniaPopover("bridge", active: isShown)
             }
+            // Context menus are separate windows: keep the notch open while one is being tracked.
+            .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+                vm.setOmniaPopover("menu", active: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+                vm.setOmniaPopover("menu", active: false)
+            }
             .onDisappear {
                 if showBridgePopover {
                     showBridgePopover = false
                     vm.setOmniaPopover("bridge", active: false)
                 }
+                vm.setOmniaPopover("menu", active: false)
+                if isSearching { closeSearch() }
             }
+    }
+
+    // MARK: - Keyboard shortcuts
+
+    /// ⌘F search · ⌘↑ / ⌘↓ previous / next chat. (Zero-size buttons: SwiftUI only wires shortcuts to views.)
+    private var keyboardShortcutButtons: some View {
+        ZStack {
+            Button("Search chats") { toggleSearch() }
+                .keyboardShortcut("f", modifiers: .command)
+            Button("Previous chat") { selectAdjacentChat(offset: -1) }
+                .keyboardShortcut(.upArrow, modifiers: .command)
+            Button("Next chat") { selectAdjacentChat(offset: 1) }
+                .keyboardShortcut(.downArrow, modifiers: .command)
+        }
+        .buttonStyle(.plain)
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+    }
+
+    private func toggleSearch() {
+        if isSearching {
+            closeSearch()
+        } else {
+            isSearching = true
+            searchFocusToken += 1
+        }
+    }
+
+    private func closeSearch() {
+        isSearching = false
+        manager.searchQuery = ""
+        manager.textFieldDidBlur("search")
+    }
+
+    private func selectAdjacentChat(offset: Int) {
+        let list = manager.filteredChats
+        guard !list.isEmpty else { return }
+        let current = list.firstIndex { $0.id == manager.selectedChatID } ?? (offset > 0 ? -1 : list.count)
+        let next = min(max(current + offset, 0), list.count - 1)
+        manager.selectChat(list[next].id)
     }
 
     @ViewBuilder
@@ -193,7 +246,9 @@ struct OmniaView: View {
     @ViewBuilder
     private var detailColumn: some View {
         if let selected = manager.selectedChat {
+            // A fresh view per chat, so `@State` (hover, popovers, drop targets, ...) never leaks across chats.
             OmniaConversationView(chat: selected)
+                .id(selected.id)
         } else {
             VStack(spacing: 8) {
                 OmniaLogoIcon(size: 22, color: .white.opacity(0.25))
@@ -213,13 +268,148 @@ struct OmniaView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
 
+            if isSearching {
+                searchBar
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 4)
+            }
+
+            if !manager.visibleFolders.isEmpty {
+                folderPills
+                    .padding(.bottom, 4)
+            }
+
             if let error = manager.connectionError {
                 connectionStrip(error)
                     .padding(.horizontal, 8)
                     .padding(.bottom, 4)
             }
 
+            invitesSection
+
             chatList
+        }
+    }
+
+    // MARK: Search and folders
+
+    private var searchBar: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.45))
+
+            OmniaInputField(
+                text: $manager.searchQuery,
+                placeholder: "Search chats",
+                isComposing: manager.isComposing,
+                accentColor: NSColor(manager.accentColor),
+                fontSize: 11,
+                focusToken: searchFocusToken,
+                onEscape: { closeSearch() },
+                onFocusChange: { focused in
+                    if focused {
+                        manager.textFieldDidFocus("search")
+                    } else {
+                        manager.textFieldDidBlur("search")
+                    }
+                }
+            )
+            .frame(height: 16)
+
+            if !manager.searchQuery.isEmpty {
+                Button {
+                    manager.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.4))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(Capsule().fill(Color.white.opacity(0.08)))
+    }
+
+    private var folderPills: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 3) {
+                ForEach(manager.visibleFolders) { folder in
+                    let isActive = manager.selectedFolderID == folder.id
+                    Button {
+                        manager.selectedFolderID = isActive ? nil : folder.id
+                    } label: {
+                        Text(folder.name)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .lineLimit(1)
+                            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.55))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule().fill(isActive ? manager.accentColor.opacity(0.45) : Color.white.opacity(0.07))
+                            )
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Folder \(folder.name)")
+                    .accessibilityAddTraits(isActive ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 8)
+        }
+    }
+
+    // MARK: Invites
+
+    @ViewBuilder
+    private var invitesSection: some View {
+        let invites = manager.pendingInvites
+        if !invites.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(invites.count == 1 ? "1 Invite" : "\(invites.count) Invites")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.5))
+
+                ForEach(invites.prefix(3)) { invite in
+                    OmniaInviteRow(
+                        invite: invite,
+                        avatar: invite.avatarMXC.flatMap { manager.avatarImages[$0] },
+                        accent: manager.accentColor,
+                        isProcessing: manager.processingInviteIDs.contains(invite.roomID),
+                        onAppear: { manager.loadAvatarIfNeeded(for: invite) },
+                        onAccept: { Task { await manager.acceptInvite(invite) } },
+                        onDecline: { Task { await manager.declineInvite(invite) } }
+                    )
+                }
+
+                if invites.count > 3 {
+                    Text("+\(invites.count - 3) more")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.white.opacity(0.4))
+                }
+
+                if let error = manager.inviteError {
+                    Text(error)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(OmniaViewPalette.errorRed)
+                        .lineLimit(2)
+                }
+            }
+            .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(OmniaViewPalette.cardFill)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(OmniaViewPalette.cardStroke, lineWidth: 1)
+                    )
+            )
+            .padding(.horizontal, 6)
+            .padding(.bottom, 4)
         }
     }
 
@@ -232,6 +422,14 @@ struct OmniaView: View {
             }
 
             Spacer(minLength: 2)
+
+            toolbarIconButton(
+                systemName: "magnifyingglass",
+                help: "Search chats (⌘F)",
+                tint: isSearching ? manager.accentColor : nil
+            ) {
+                toggleSearch()
+            }
 
             if let noteID = manager.noteToSelfChatID {
                 toolbarIconButton(systemName: "note.text", help: "Note to self") {
@@ -290,17 +488,19 @@ struct OmniaView: View {
     private func toolbarIconButton(
         systemName: String,
         help: String,
+        tint: Color? = nil,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.65))
+                .foregroundStyle(tint ?? Color.white.opacity(0.65))
                 .frame(width: 20, height: 20)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(help)
     }
 
     private var bridgeHealthButton: some View {
@@ -405,6 +605,8 @@ struct OmniaView: View {
                                 isSelected: manager.selectedChatID == chat.id,
                                 accent: manager.accentColor,
                                 now: context.date,
+                                isOmniaAppInstalled: manager.isOmniaAppInstalled,
+                                onAppear: { manager.loadAvatarIfNeeded(for: chat) },
                                 onSelect: { manager.selectChat(chat.id) },
                                 onCopyCode: { code in manager.copyVerificationCode(code, for: chat) },
                                 onDropFile: { providers in handleDrop(providers, onto: chat) }
@@ -487,6 +689,76 @@ struct OmniaView: View {
     }
 }
 
+// MARK: - Invite Row
+
+private struct OmniaInviteRow: View {
+    let invite: OmniaInvite
+    let avatar: NSImage?
+    let accent: Color
+    let isProcessing: Bool
+    let onAppear: () -> Void
+    let onAccept: () -> Void
+    let onDecline: () -> Void
+
+    var body: some View {
+        HStack(spacing: 6) {
+            OmniaAvatarView(name: invite.name, image: avatar, networks: [], size: 22, showBadge: false)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Text(invite.name)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 2)
+
+            if isProcessing {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.7)
+            } else {
+                Button(action: onDecline) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .frame(width: 20, height: 20)
+                        .background(Circle().fill(Color.white.opacity(0.1)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Decline invite")
+                .accessibilityLabel("Decline invite to \(invite.name)")
+
+                Button(action: onAccept) {
+                    Text("Accept")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(accent))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Accept invite")
+                .accessibilityLabel("Accept invite to \(invite.name)")
+            }
+        }
+        .onAppear(perform: onAppear)
+    }
+
+    private var subtitle: String {
+        if let inviter = invite.inviterName, !inviter.isEmpty {
+            return invite.isDirect ? "Wants to chat" : "Invited by \(inviter)"
+        }
+        return invite.isDirect ? "Wants to chat" : "Room invite"
+    }
+}
+
 // MARK: - Chat Row
 
 private struct OmniaChatRow: View {
@@ -495,9 +767,14 @@ private struct OmniaChatRow: View {
     let isSelected: Bool
     let accent: Color
     let now: Date
+    let isOmniaAppInstalled: Bool
+    let onAppear: () -> Void
     let onSelect: () -> Void
     let onCopyCode: (String) -> Void
     let onDropFile: ([NSItemProvider]) -> Bool
+
+    /// Actions only: the row re-renders from its inputs, never by observing the manager.
+    private let manager = OmniaManager.shared
 
     @State private var isDropTargeted = false
 
@@ -538,6 +815,74 @@ private struct OmniaChatRow: View {
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             onDropFile(providers)
         }
+        // Avatars load for every chat as its row appears, not just the first screenful.
+        .onAppear(perform: onAppear)
+        .contextMenu { contextMenuItems }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(accessibilityDescription)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(named: "Open chat", onSelect)
+    }
+
+    private var accessibilityDescription: String {
+        var parts = [chat.displayName]
+        if chat.isUnread {
+            parts.append(chat.unreadCount > 0 ? "\(chat.unreadCount) unread" : "marked unread")
+        }
+        if chat.isMuted { parts.append("muted") }
+        if chat.isPinned { parts.append("pinned") }
+        if let preview = chat.lastMessage?.previewText, !preview.isEmpty {
+            parts.append(preview)
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    // MARK: Context menu
+
+    @ViewBuilder
+    private var contextMenuItems: some View {
+        Button(chat.isMuted ? "Unmute" : "Mute") {
+            Task { await manager.setMuted(chat, muted: !chat.isMuted) }
+        }
+        Button(chat.isPinned ? "Unpin" : "Pin") {
+            Task { await manager.setPinned(chat, pinned: !chat.isPinned) }
+        }
+        Button("Archive") {
+            Task { await manager.archiveChat(chat) }
+        }
+        if chat.isUnread {
+            Button("Mark as read") {
+                Task { await manager.markAsRead(chat) }
+            }
+        } else {
+            Button("Mark as unread") {
+                Task { await manager.markAsUnread(chat) }
+            }
+        }
+
+        Menu("Snooze") {
+            Button("In 30 minutes") { snooze(until: Date().addingTimeInterval(30 * 60)) }
+            Button("In 1 hour") { snooze(until: Date().addingTimeInterval(60 * 60)) }
+            Button("In 3 hours") { snooze(until: Date().addingTimeInterval(3 * 60 * 60)) }
+            Button("Tomorrow at 9:00 AM") { snooze(until: OmniaSnooze.tomorrowAtNine()) }
+            if isSnoozed {
+                Divider()
+                Button("Remove snooze") {
+                    Task { await manager.unsnoozeChat(chat) }
+                }
+            }
+        }
+
+        if isOmniaAppInstalled {
+            Divider()
+            Button("Open in omnia") {
+                manager.openOmniaApp(roomID: chat.effectiveSendRoomID)
+            }
+        }
+    }
+
+    private func snooze(until date: Date) {
+        Task { await manager.snoozeChat(chat, until: date) }
     }
 
     private var rowFill: Color {

@@ -9,7 +9,6 @@ import AVFoundation
 import Combine
 import Defaults
 import KeyboardShortcuts
-import Sparkle
 import SwiftUI
 
 @main
@@ -18,18 +17,8 @@ struct DynamicNotchApp: App {
     @Default(.menubarIcon) var showMenuBarIcon
     @Environment(\.openWindow) var openWindow
 
-    let updaterController: SPUStandardUpdaterController
-
     init() {
-        // Keep upstream Sparkle inactive so it does not overwrite this fork;
         // ForkUpdateManager handles in-app updates from orvoss/boring.notch releases.
-        updaterController = SPUStandardUpdaterController(
-            startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
-
-        // Initialize the settings window controller with the updater controller
-        SettingsWindowController.shared.setUpdaterController(updaterController)
-
-        // Start fork update monitoring
         _ = ForkUpdateManager.shared
     }
 
@@ -41,7 +30,7 @@ struct DynamicNotchApp: App {
                 }
             }
             .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
-            CheckForUpdatesView(updater: updaterController.updater, openSettingsOnAction: true)
+            CheckForUpdatesView(openSettingsOnAction: true)
             Divider()
             Button("Restart Boring Notch") {
                 ApplicationRelauncher.restart()
@@ -70,7 +59,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var screenLockedObserver: Any?
     private var screenUnlockedObserver: Any?
     private var isScreenLocked: Bool = false
-    private var windowScreenDidChangeObserver: Any?
+    private var windowScreenDidChangeObservers: [ObjectIdentifier: Any] = [:]
     private var dragDetectors: [String: DragDetector] = [:] // UUID -> DragDetector
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -153,23 +142,27 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func removeWindowObserver(for window: NSWindow) {
+        if let obs = windowScreenDidChangeObservers.removeValue(forKey: ObjectIdentifier(window)) {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
     private func cleanupWindows(shouldInvert: Bool = false) {
         let shouldCleanupMulti = shouldInvert ? !Defaults[.showOnAllDisplays] : Defaults[.showOnAllDisplays]
         
         if shouldCleanupMulti {
             windows.values.forEach { window in
+                removeWindowObserver(for: window)
                 window.close()
                 NotchSpaceManager.shared.notchSpace.windows.remove(window)
             }
             windows.removeAll()
             viewModels.removeAll()
         } else if let window = window {
+            removeWindowObserver(for: window)
             window.close()
             NotchSpaceManager.shared.notchSpace.windows.remove(window)
-            if let obs = windowScreenDidChangeObserver {
-                NotificationCenter.default.removeObserver(obs)
-                windowScreenDidChangeObserver = nil
-            }
             self.window = nil
         }
     }
@@ -262,7 +255,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         NotchSpaceManager.shared.notchSpace.windows.insert(window)
 
         // Observe when the window's screen changes so we can update drag detectors
-        windowScreenDidChangeObserver = NotificationCenter.default.addObserver(
+        let observer = NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeScreenNotification,
             object: window,
             queue: .main) { [weak self] _ in
@@ -270,6 +263,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self?.setupDragDetectors()
                 }
         }
+        windowScreenDidChangeObservers[ObjectIdentifier(window)] = observer
         return window
     }
 
@@ -419,6 +413,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             await MainActor.run {
                                 guard let viewModel else { return }
                                 let shouldPrevent = viewModel.isBatteryPopoverActive
+                                    || viewModel.isUpdatePopoverActive
                                     || viewModel.isOmniaPopoverActive
                                     || viewModel.isSearchFieldActive
                                     || SharingStateManager.shared.preventNotchClose
@@ -512,16 +507,48 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        KeyboardShortcuts.onKeyDown(for: .openAIUsage) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, Defaults[.enableAIUsage] else { return }
+
+                let mouseLocation = NSEvent.mouseLocation
+                var viewModel = self.vm
+
+                if Defaults[.showOnAllDisplays] {
+                    for screen in NSScreen.screens {
+                        if screen.frame.contains(mouseLocation),
+                           let uuid = screen.displayUUID,
+                           let screenViewModel = self.viewModels[uuid] {
+                            viewModel = screenViewModel
+                            break
+                        }
+                    }
+                }
+
+                self.closeNotchTask?.cancel()
+                self.closeNotchTask = nil
+
+                if viewModel.notchState == .open && self.coordinator.currentView == .aiUsage {
+                    viewModel.close()
+                } else {
+                    self.coordinator.currentView = .aiUsage
+                    AIUsageManager.shared.refreshIfStale(tabOpening: true)
+                    viewModel.open()
+                }
+            }
+        }
+
         MainActor.assumeIsolated {
             OmniaManager.shared.startIfEnabled()
         }
 
         if !Defaults[.showOnAllDisplays] {
-            let viewModel = self.vm
-            let window = createBoringNotchWindow(
-                for: NSScreen.main ?? NSScreen.screens.first!, with: viewModel)
-            self.window = window
-            adjustWindowPosition(changeAlpha: true)
+            if let screen = NSScreen.main ?? NSScreen.screens.first {
+                let viewModel = self.vm
+                let window = createBoringNotchWindow(for: screen, with: viewModel)
+                self.window = window
+                adjustWindowPosition(changeAlpha: true)
+            }
         } else {
             adjustWindowPosition(changeAlpha: true)
         }
@@ -587,6 +614,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             // Remove windows for screens that no longer exist
             for uuid in windows.keys where !currentScreenUUIDs.contains(uuid) {
                 if let window = windows[uuid] {
+                    removeWindowObserver(for: window)
                     window.close()
                     NotchSpaceManager.shared.notchSpace.windows.remove(window)
                     windows.removeValue(forKey: uuid)

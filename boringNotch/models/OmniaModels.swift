@@ -147,6 +147,18 @@ struct OmniaReactionSummary: Identifiable, Equatable, Sendable {
     let myEventID: String?
 }
 
+/// Delivery state of one of the user's own messages.
+enum OmniaSendState: Equatable, Sendable {
+    case sent
+    case sending
+    case failed(String)
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
 struct OmniaMessage: Identifiable, Equatable, Sendable {
     let id: String
     let roomID: String
@@ -163,6 +175,22 @@ struct OmniaMessage: Identifiable, Equatable, Sendable {
     let replyToSender: String?
     let mediaThumbnailMXC: String?
     var reactions: [OmniaReactionSummary]
+    var sendState: OmniaSendState = .sent
+    var isEdited: Bool = false
+    /// The event being replied to (`m.relates_to.m.in_reply_to.event_id`), if any.
+    var replyToEventID: String? = nil
+    /// The full-size media `mxc://` URI (images, video, audio, files, stickers).
+    var mediaMXC: String? = nil
+    var mediaFileName: String? = nil
+    var mediaMimeType: String? = nil
+    var mediaSizeBytes: Int64? = nil
+
+    var isMedia: Bool {
+        switch msgtype {
+        case "m.image", "m.video", "m.audio", "m.file", "m.sticker": return true
+        default: return false
+        }
+    }
 
     /// A one-line summary for chat rows and sneak peeks.
     var previewText: String {
@@ -214,6 +242,26 @@ struct OmniaChat: Identifiable, Equatable, Sendable {
 
     var isUnread: Bool { unreadCount > 0 || isMarkedUnread }
     var primaryNetwork: OmniaNetwork? { networks.first }
+}
+
+/// A pending room invitation (`rooms.invite` in /sync).
+struct OmniaInvite: Identifiable, Codable, Equatable, Sendable {
+    var id: String { roomID }
+    let roomID: String
+    let name: String
+    let inviterName: String?
+    let avatarMXC: String?
+    let isDirect: Bool
+}
+
+/// One room a merged chat can send to (shown in the network switcher).
+struct OmniaSendTarget: Identifiable, Equatable, Sendable {
+    var id: String { roomID }
+    let roomID: String
+    let network: OmniaNetwork?
+    let title: String
+    let isSelected: Bool
+    let isEncrypted: Bool
 }
 
 // MARK: - Calls, bridge health, sneak peeks

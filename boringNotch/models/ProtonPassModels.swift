@@ -5,6 +5,7 @@
 
 import CryptoKit
 import Foundation
+import Security
 import SwiftUI
 
 // MARK: - Item Types
@@ -116,8 +117,15 @@ struct ProtonPassVault: Identifiable, Hashable, Sendable {
     let shareId: String
     let name: String
     let itemCount: Int?
+    var lastUpdated: Date? = nil
 
     var id: String { shareId }
+
+    /// Menu label such as `Personal (12)`; the count is omitted when the CLI did not report one.
+    var menuLabel: String {
+        guard let itemCount else { return name }
+        return "\(name) (\(itemCount))"
+    }
 }
 
 struct ProtonPassExtraField: Identifiable, Hashable, Sendable {
@@ -152,12 +160,91 @@ struct ProtonPassItem: Identifiable, Hashable, Sendable {
 
     // Non-login summary / searchable snippet
     let summary: String?
+    /// Lowercased, non-secret metadata only (never passwords, note bodies, keys or card numbers).
     let searchBlob: String
     let modifiedAt: Date?
     let pinned: Bool
     let sharedWithMe: Bool
 
+    // Extra metadata (present when the CLI reports it)
+    let isFavorite: Bool
+    let hasPasskey: Bool
+    let attachmentCount: Int
+
+    // Precomputed once at construction so per-keystroke ranking never re-lowercases or re-parses URLs.
+    let searchTitle: String
+    let searchTitleWords: [String]
+    let searchTitleCompact: String
+    let searchHosts: [String]
+    let searchDomainLabels: [String]
+    let searchSubtitleFields: [String]
+    let searchPrimaryHost: String
+
     var id: String { "\(shareId)::\(itemId)" }
+
+    init(
+        shareId: String,
+        itemId: String,
+        title: String,
+        type: ProtonPassItemType,
+        vaultName: String,
+        username: String?,
+        email: String?,
+        urls: [String],
+        hasTotp: Bool,
+        hasPassword: Bool,
+        hasNote: Bool,
+        summary: String?,
+        searchBlob: String,
+        modifiedAt: Date?,
+        pinned: Bool,
+        sharedWithMe: Bool,
+        isFavorite: Bool = false,
+        hasPasskey: Bool = false,
+        attachmentCount: Int = 0
+    ) {
+        self.shareId = shareId
+        self.itemId = itemId
+        self.title = title
+        self.type = type
+        self.vaultName = vaultName
+        self.username = username
+        self.email = email
+        self.urls = urls
+        self.hasTotp = hasTotp
+        self.hasPassword = hasPassword
+        self.hasNote = hasNote
+        self.summary = summary
+        self.searchBlob = searchBlob
+        self.modifiedAt = modifiedAt
+        self.pinned = pinned
+        self.sharedWithMe = sharedWithMe
+        self.isFavorite = isFavorite
+        self.hasPasskey = hasPasskey
+        self.attachmentCount = attachmentCount
+
+        let lowerTitle = title.lowercased()
+        self.searchTitle = lowerTitle
+        self.searchTitleWords = ProtonPassSearchEngine.titleWords(lowerTitle)
+        self.searchTitleCompact = lowerTitle.replacingOccurrences(of: " ", with: "")
+
+        var hosts: [String] = []
+        for raw in urls {
+            if let host = Self.extractHost(from: raw)?.lowercased(), !hosts.contains(host) {
+                hosts.append(host)
+            }
+        }
+        self.searchHosts = hosts
+        self.searchPrimaryHost = hosts.first ?? ""
+        self.searchDomainLabels = hosts.compactMap(ProtonPassSearchEngine.primaryDomainLabel)
+
+        var subtitleFields: [String] = []
+        if let username { subtitleFields.append(username.lowercased()) }
+        if let email { subtitleFields.append(email.lowercased()) }
+        if let summary { subtitleFields.append(summary.lowercased()) }
+        subtitleFields.append(contentsOf: hosts)
+        self.searchSubtitleFields = subtitleFields
+    }
 
     var primarySubtitle: String? {
         switch type {
@@ -604,15 +691,32 @@ struct ProtonPassCopyField: Identifiable, Hashable, Sendable {
         }
     }
 
+    /// True for 15-digit American Express numbers (prefix 34 or 37), which print as 4-6-5.
+    private static func isAmex(_ digits: String) -> Bool {
+        digits.count == 15
+            && digits.allSatisfy { $0.isNumber }
+            && (digits.hasPrefix("34") || digits.hasPrefix("37"))
+    }
+
     var formattedCardNumber: String {
         let digits = value.filter { !$0.isWhitespace }
         guard digits.count >= 8 else { return value }
+
+        let groupSizes: [Int]? = Self.isAmex(digits) ? [4, 6, 5] : nil
         var groups: [String] = []
         var idx = digits.startIndex
+        var groupIndex = 0
         while idx < digits.endIndex {
-            let next = digits.index(idx, offsetBy: 4, limitedBy: digits.endIndex) ?? digits.endIndex
+            let size: Int
+            if let groupSizes, groupIndex < groupSizes.count {
+                size = groupSizes[groupIndex]
+            } else {
+                size = 4
+            }
+            let next = digits.index(idx, offsetBy: size, limitedBy: digits.endIndex) ?? digits.endIndex
             groups.append(String(digits[idx..<next]))
             idx = next
+            groupIndex += 1
         }
         return groups.joined(separator: " ")
     }
@@ -620,9 +724,22 @@ struct ProtonPassCopyField: Identifiable, Hashable, Sendable {
     var maskedCardNumber: String {
         let digits = value.filter { $0.isNumber }
         if digits.count >= 4 {
+            if Self.isAmex(digits) {
+                return "•••• •••••• •\(digits.suffix(4))"
+            }
             return "•••• •••• •••• \(digits.suffix(4))"
         }
         return "••••••••••••"
+    }
+
+    /// True when the value spans several lines (SSH keys, notes).
+    var isMultilineValue: Bool {
+        value.contains(where: { $0.isNewline })
+    }
+
+    /// Note bodies are hidden until the user explicitly reveals them.
+    var isNoteBody: Bool {
+        kind == .multiline && id == "note"
     }
 }
 
@@ -649,6 +766,8 @@ enum ProtonPassCLIError: LocalizedError, Equatable {
     case timeout(String)
     case invalidOutput(String)
     case commandFailed(String)
+    /// The installed pass-cli does not know the requested subcommand or flag.
+    case unsupported(String)
 
     var errorDescription: String? {
         switch self {
@@ -660,7 +779,8 @@ enum ProtonPassCLIError: LocalizedError, Equatable {
              .networkError(let msg),
              .timeout(let msg),
              .invalidOutput(let msg),
-             .commandFailed(let msg):
+             .commandFailed(let msg),
+             .unsupported(let msg):
             return msg
         }
     }
@@ -756,7 +876,11 @@ enum ProtonPassJSONParser {
             let name = trimOrNil(obj["name"] ?? dict(obj["content"])?["name"])
             guard let shareId, let name else { return nil }
             let count = intValue(obj["item_count"] ?? obj["itemCount"] ?? obj["items_count"] ?? obj["itemsCount"])
-            return ProtonPassVault(shareId: shareId, name: name, itemCount: count)
+            let updated = parseDate(
+                obj["update_time"] ?? obj["updateTime"] ?? obj["modify_time"] ?? obj["modifyTime"]
+                    ?? obj["last_updated"] ?? obj["lastUpdated"] ?? obj["updated_at"]
+            )
+            return ProtonPassVault(shareId: shareId, name: name, itemCount: count, lastUpdated: updated)
         }
     }
 
@@ -968,10 +1092,18 @@ enum ProtonPassJSONParser {
         let sectionFields = normalizeSectionFields(type: type, payload: payload)
         let allExtraFields = topExtraFields + sectionFields
 
+        // Summary-only list output (no `--show-secrets`) may still carry presence flags.
         let hasTotp = (totpUri != nil && !(totpUri?.isEmpty ?? true))
             || allExtraFields.contains(where: { $0.kind == .totp })
-        let hasPassword = password != nil
-        let hasNote = note != nil
+            || boolValue(raw["has_totp"] ?? raw["hasTotp"])
+        let hasPassword = password != nil || boolValue(raw["has_password"] ?? raw["hasPassword"])
+        let hasNote = note != nil || boolValue(raw["has_note"] ?? raw["hasNote"])
+        let isFavorite = boolValue(raw["favorite"] ?? raw["is_favorite"] ?? raw["isFavorite"])
+        let hasPasskey = (array(loginData?["passkeys"] ?? raw["passkeys"])?.isEmpty == false)
+            || boolValue(raw["has_passkey"] ?? raw["hasPasskey"])
+        let attachmentCount = array(outerContent["attachments"] ?? raw["attachments"] ?? raw["files"])?.count
+            ?? intValue(raw["attachment_count"] ?? raw["attachmentCount"] ?? raw["files_count"])
+            ?? 0
 
         let typeFields = normalizeTypeFields(type: type, payload: payload, raw: raw)
         let summary = computeSummary(type: type, typeFields: typeFields, raw: raw, note: note)
@@ -982,7 +1114,8 @@ enum ProtonPassJSONParser {
         let modifiedAt = parseDate(raw["modify_time"] ?? raw["modifyTime"] ?? raw["modified_at"])
         let pinned = boolValue(raw["pinned"])
 
-        // Build rich searchable metadata blob (excluding raw passwords/CVVs/private keys so secrets aren't accidentally surfaced)
+        // Build searchable metadata blob. Only non-secret metadata is indexed: never passwords, CVVs,
+        // private keys, card numbers, TOTP seeds, note bodies or hidden / free-text extra field values.
         var searchParts: [String] = [title, vaultName, type.displayName, type.pluralName]
         if let username { searchParts.append(username) }
         if let email { searchParts.append(email) }
@@ -1003,14 +1136,11 @@ enum ProtonPassJSONParser {
         for key in searchableIdentityKeys {
             if let value = typeFields[key], !value.isEmpty { searchParts.append(value) }
         }
-        if let note { searchParts.append(note) }
+        // Extra field *names* and section titles are labels, not secrets; their values are not indexed.
         for field in allExtraFields {
             searchParts.append(field.name)
             if let section = field.section, !section.isEmpty {
                 searchParts.append(section)
-            }
-            if field.kind == .text || field.kind == .date {
-                searchParts.append(field.value)
             }
         }
         let searchBlob = searchParts.joined(separator: " ").lowercased()
@@ -1031,7 +1161,10 @@ enum ProtonPassJSONParser {
             searchBlob: searchBlob,
             modifiedAt: modifiedAt,
             pinned: pinned,
-            sharedWithMe: sharedWithMe
+            sharedWithMe: sharedWithMe,
+            isFavorite: isFavorite,
+            hasPasskey: hasPasskey,
+            attachmentCount: attachmentCount
         )
 
         let detail: ProtonPassItemDetail?
@@ -1309,15 +1442,7 @@ enum ProtonPassJSONParser {
         case .identity:
             return typeFields["fullName"] ?? typeFields["identityEmail"]
         case .note:
-            if let note {
-                let firstLine = note
-                    .components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .first(where: { !$0.isEmpty })
-                if let firstLine {
-                    return String(firstLine.prefix(48))
-                }
-            }
+            // Never surface any part of a secure note body (list subtitle, search index).
             return nil
         default:
             return nil
@@ -1389,8 +1514,12 @@ enum TOTPGenerator {
         let trimmed = uriOrSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        if trimmed.lowercased().hasPrefix("otpauth://"),
-           let components = URLComponents(string: trimmed) {
+        if trimmed.lowercased().hasPrefix("otpauth://") {
+            // Only time-based codes are supported; `otpauth://hotp/...` (counter based) is rejected.
+            guard let components = URLComponents(string: trimmed),
+                  components.host?.lowercased() == "totp" else {
+                return nil
+            }
             let items = components.queryItems ?? []
             var query: [String: String] = [:]
             for item in items {
@@ -1405,15 +1534,18 @@ enum TOTPGenerator {
                 return nil
             }
 
-            let algo: Algorithm
-            switch query["algorithm"]?.uppercased() {
-            case "SHA256": algo = .sha256
-            case "SHA512": algo = .sha512
-            default: algo = .sha1
-            }
+            let algo = normalizedAlgorithm(query["algorithm"])
 
             let digits = min(max(Int(query["digits"] ?? "") ?? 6, 4), 10)
-            let period = max(Int(query["period"] ?? "") ?? 30, 1)
+
+            // Missing or non-numeric periods default to 30s; an explicit zero / negative period is invalid.
+            let period: Int
+            if let rawPeriod = query["period"], let parsedPeriod = Int(rawPeriod.trimmingCharacters(in: .whitespaces)) {
+                guard parsedPeriod > 0 else { return nil }
+                period = parsedPeriod
+            } else {
+                period = 30
+            }
 
             return Parameters(secret: secretData, algorithm: algo, digits: digits, period: period)
         }
@@ -1426,16 +1558,32 @@ enum TOTPGenerator {
         return nil
     }
 
+    /// Maps `SHA1`, `SHA-1`, `sha-256`, `SHA512`... (any case, optional hyphen) to an algorithm; unknown values use SHA-1.
+    static func normalizedAlgorithm(_ raw: String?) -> Algorithm {
+        let key = (raw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+            .replacingOccurrences(of: "-", with: "")
+            .replacingOccurrences(of: "_", with: "")
+        switch key {
+        case "SHA256": return .sha256
+        case "SHA512": return .sha512
+        default: return .sha1
+        }
+    }
+
     static func generate(uriOrSecret: String, at date: Date = Date()) -> TOTPCodeSnapshot? {
         guard let params = parse(uriOrSecret: uriOrSecret) else { return nil }
         return generate(parameters: params, at: date)
     }
 
     static func generate(parameters: Parameters, at date: Date = Date()) -> TOTPCodeSnapshot {
+        // Directly constructed parameters may carry an invalid period; never divide by zero.
+        let period = parameters.period > 0 ? parameters.period : 30
         let epoch = Int(date.timeIntervalSince1970)
-        let counter = UInt64(max(0, epoch / parameters.period))
-        let elapsed = ((epoch % parameters.period) + parameters.period) % parameters.period
-        let remaining = parameters.period - elapsed
+        let counter = UInt64(max(0, epoch / period))
+        let elapsed = ((epoch % period) + period) % period
+        let remaining = period - elapsed
 
         var bigEndianCounter = counter.bigEndian
         let counterData = Data(bytes: &bigEndianCounter, count: MemoryLayout<UInt64>.size)
@@ -1473,7 +1621,7 @@ enum TOTPGenerator {
         let numericCode = UInt64(truncated) % modulus
         let formatted = String(format: "%0\(parameters.digits)llu", numericCode)
 
-        return TOTPCodeSnapshot(code: formatted, remainingSeconds: remaining, period: parameters.period)
+        return TOTPCodeSnapshot(code: formatted, remainingSeconds: remaining, period: period)
     }
 
     static func base32Decode(_ input: String) -> Data? {
@@ -1520,19 +1668,42 @@ struct CachedFallbackTOTP: Equatable, Hashable, Sendable {
 enum ProtonPassSearchEngine {
     static let sharedWithMeVaultID = "__shared_with_me__"
 
-    /// Lowercased browser / system app names that say nothing about which login the user wants.
-    static let ignoredContextApps: Set<String> = [
+    /// Lowercased names of web browsers. A browser's *name* says nothing about which login the user wants,
+    /// but the host of its active tab does (see `browserHostBoost`).
+    static let knownBrowserNames: Set<String> = [
         "safari", "google chrome", "chrome", "arc", "firefox", "brave browser", "brave",
         "microsoft edge", "edge", "orion", "zen", "zen browser", "vivaldi", "opera",
-        "chromium", "helium", "dia", "finder", "boringnotch", "boring.notch",
+        "chromium", "helium", "dia",
+    ]
+
+    /// Lowercased system / self app names that never indicate a login.
+    static let nonBrowserIgnoredApps: Set<String> = [
+        "finder", "boringnotch", "boring.notch",
         "loginwindow", "system settings", "system preferences", "spotlight",
     ]
+
+    /// Names that must not boost logins by *app name* (browsers are matched by active-tab host instead).
+    static let ignoredContextApps: Set<String> = knownBrowserNames.union(nonBrowserIgnoredApps)
 
     static func normalizedBoostAppName(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard name.count >= 2, !ignoredContextApps.contains(name) else { return nil }
         return name
+    }
+
+    static func isBrowserAppName(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return knownBrowserNames.contains(name)
+    }
+
+    /// Lowercased host without a leading `www.`; `nil` for empty input.
+    static func normalizedBrowserHost(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+        return host.isEmpty ? nil : host
     }
 
     static func availableCategories(for items: [ProtonPassItem]) -> [ProtonPassFilterCategory] {
@@ -1551,7 +1722,8 @@ enum ProtonPassSearchEngine {
         category: ProtonPassFilterCategory,
         vaultShareId: String?,
         recentIDs: [String],
-        frontmostAppName: String?
+        frontmostAppName: String?,
+        activeBrowserHost: String? = nil
     ) -> [ProtonPassItem] {
         let scoped = items.filter { item in
             guard category.matches(item.type) else { return false }
@@ -1568,11 +1740,17 @@ enum ProtonPassSearchEngine {
         }
 
         let normalizedApp = normalizedBoostAppName(frontmostAppName)
+        let browserHost = normalizedBrowserHost(activeBrowserHost)
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         if trimmedQuery.isEmpty {
             let decorated = scoped.map { item in
-                (item: item, boost: frontmostAppBoost(for: item, normalizedAppName: normalizedApp), recent: recentRanks[item.id])
+                (
+                    item: item,
+                    boost: frontmostAppBoost(for: item, normalizedAppName: normalizedApp)
+                        + browserHostBoost(for: item, normalizedHost: browserHost),
+                    recent: recentRanks[item.id]
+                )
             }
             return decorated.sorted { lhs, rhs in
                 if lhs.boost != rhs.boost { return lhs.boost > rhs.boost }
@@ -1595,7 +1773,8 @@ enum ProtonPassSearchEngine {
                 query: trimmedQuery,
                 tokens: tokens,
                 recentRank: recentRanks[item.id],
-                normalizedAppName: normalizedApp
+                normalizedAppName: normalizedApp,
+                browserHost: browserHost
             ) {
                 scored.append((item, score))
             }
@@ -1607,27 +1786,30 @@ enum ProtonPassSearchEngine {
     }
 
     /// Returns `nil` when the item does not match the query. `query` and `tokens` must already be lowercased/trimmed.
+    /// Uses only the fields precomputed on `ProtonPassItem`, so no per-call lowercasing or URL parsing happens.
     static func matchScore(
         item: ProtonPassItem,
         query: String,
         tokens: [String],
         recentRank: Int?,
-        normalizedAppName: String?
+        normalizedAppName: String?,
+        browserHost: String? = nil
     ) -> Int? {
-        let title = item.title.lowercased()
-        let host = item.primaryHost?.lowercased() ?? ""
+        let title = item.searchTitle
+        let host = item.searchPrimaryHost
         let blob = item.searchBlob
+        let subtitleFields = item.searchSubtitleFields
         var score = 0
 
         if title == query || (!host.isEmpty && host == query) {
             score += 1000
         } else if title.hasPrefix(query) || (!host.isEmpty && host.hasPrefix(query)) {
             score += 650
-        } else if titleWords(title).contains(where: { $0.hasPrefix(query) }) {
+        } else if item.searchTitleWords.contains(where: { $0.hasPrefix(query) }) {
             score += 450
         } else if title.contains(query) {
             score += 320
-        } else if subtitleFields(of: item).contains(where: { $0.contains(query) }) {
+        } else if subtitleFields.contains(where: { $0.contains(query) }) {
             score += 210
         } else if blob.contains(query) {
             score += 130
@@ -1638,7 +1820,7 @@ enum ProtonPassSearchEngine {
         for token in tokens {
             if title.contains(token) {
                 tokenPoints += 60
-            } else if subtitleFields(of: item).contains(where: { $0.contains(token) }) {
+            } else if subtitleFields.contains(where: { $0.contains(token) }) {
                 tokenPoints += 40
             } else if blob.contains(token) {
                 tokenPoints += 20
@@ -1651,20 +1833,43 @@ enum ProtonPassSearchEngine {
         if score == 0 && tokenPoints == 0 { return nil }
         score += tokenPoints
 
-        return finalize(score, item, recentRank, normalizedAppName)
+        return finalize(score, item, recentRank, normalizedAppName, normalizedBrowserHost(browserHost))
     }
 
     private static func finalize(
         _ base: Int,
         _ item: ProtonPassItem,
         _ recentRank: Int?,
-        _ normalizedAppName: String?
+        _ normalizedAppName: String?,
+        _ normalizedHost: String?
     ) -> Int {
         var score = base
         if item.pinned { score += 35 }
         if let recentRank { score += max(0, 80 - recentRank * 8) }
         score += frontmostAppBoost(for: item, normalizedAppName: normalizedAppName) / 2
+        score += browserHostBoost(for: item, normalizedHost: normalizedHost) / 3
         return score
+    }
+
+    /// Boost for logins whose saved website matches the host of the browser's active tab.
+    /// Exact host 600, sub/parent-domain 480, same registrable label 260. `normalizedHost` must come from
+    /// `normalizedBrowserHost`.
+    static func browserHostBoost(for item: ProtonPassItem, normalizedHost: String?) -> Int {
+        guard item.type == .login,
+              let host = normalizedHost, !host.isEmpty,
+              !item.searchHosts.isEmpty else { return 0 }
+
+        var best = 0
+        for itemHost in item.searchHosts {
+            if itemHost == host { return 600 }
+            if host.hasSuffix("." + itemHost) || itemHost.hasSuffix("." + host) {
+                best = max(best, 480)
+            }
+        }
+        if best == 0, let label = primaryDomainLabel(host), item.searchDomainLabels.contains(label) {
+            best = 260
+        }
+        return best
     }
 
     static func frontmostAppBoost(for item: ProtonPassItem, normalizedAppName: String?) -> Int {
@@ -1680,9 +1885,9 @@ enum ProtonPassSearchEngine {
             if !compact.isEmpty { candidates.insert(compact) }
         }
 
-        let title = item.title.lowercased()
-        let titleCompact = title.replacingOccurrences(of: " ", with: "")
-        let labels = item.urls.compactMap(ProtonPassItem.extractHost).compactMap(primaryDomainLabel)
+        let title = item.searchTitle
+        let titleCompact = item.searchTitleCompact
+        let labels = item.searchDomainLabels
 
         // Exact title or primary domain label match.
         for candidate in candidates {
@@ -1691,7 +1896,7 @@ enum ProtonPassSearchEngine {
         }
 
         // Word / prefix / contains match.
-        let words = titleWords(title)
+        let words = item.searchTitleWords
         for candidate in candidates where candidate.count >= 2 {
             if words.contains(candidate) || title.hasPrefix(candidate) { return 140 }
             if candidate.count >= 3 {
@@ -1716,21 +1921,12 @@ enum ProtonPassSearchEngine {
 
     // MARK: Helpers
 
-    private static func titleWords(_ title: String) -> [String] {
+    static func titleWords(_ title: String) -> [String] {
         title.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
     }
 
-    private static func subtitleFields(of item: ProtonPassItem) -> [String] {
-        var fields: [String] = []
-        if let username = item.username { fields.append(username.lowercased()) }
-        if let email = item.email { fields.append(email.lowercased()) }
-        if let summary = item.summary { fields.append(summary.lowercased()) }
-        fields.append(contentsOf: item.urls.compactMap(ProtonPassItem.extractHost).map { $0.lowercased() })
-        return fields
-    }
-
     /// Main registrable label of a host (`app.slack.com` -> `slack`, `login.example.co.uk` -> `example`).
-    private static func primaryDomainLabel(_ host: String) -> String? {
+    static func primaryDomainLabel(_ host: String) -> String? {
         var h = host.lowercased()
         for prefix in ["app.", "auth.", "login.", "accounts.", "account.", "id.", "sso.", "my.", "web."] where h.hasPrefix(prefix) {
             h = String(h.dropFirst(prefix.count))
@@ -1745,4 +1941,157 @@ enum ProtonPassSearchEngine {
         }
         return parts[parts.count - 2]
     }
+}
+
+// MARK: - Password & Passphrase Generator (SecRandomCopyBytes)
+
+enum ProtonPassGenerator {
+    struct PasswordOptions: Equatable, Sendable {
+        var length: Int = 20
+        var includeUppercase: Bool = true
+        var includeLowercase: Bool = true
+        var includeDigits: Bool = true
+        var includeSymbols: Bool = true
+    }
+
+    struct PassphraseOptions: Equatable, Sendable {
+        var wordCount: Int = 6
+        var separator: String = "-"
+        var capitalize: Bool = false
+        var appendNumber: Bool = false
+    }
+
+    static let passwordLengthRange = 8...64
+    static let passphraseWordRange = 3...12
+
+    private static let uppercaseSet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    private static let lowercaseSet = Array("abcdefghijklmnopqrstuvwxyz")
+    private static let digitSet = Array("0123456789")
+    private static let symbolSet = Array("!@#$%^&*()-_=+[]{};:,.?/~")
+
+    // MARK: Secure randomness
+
+    /// Cryptographically secure random 32-bit value; `nil` if the system RNG fails (never falls back to a weak source).
+    static func secureRandomUInt32() -> UInt32? {
+        var value: UInt32 = 0
+        let status = withUnsafeMutableBytes(of: &value) { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, MemoryLayout<UInt32>.size, base)
+        }
+        return status == errSecSuccess ? value : nil
+    }
+
+    /// Uniform random integer in `0..<upperBound` using rejection sampling (no modulo bias).
+    static func secureRandomIndex(upperBound: Int) -> Int? {
+        guard upperBound > 0, upperBound <= Int(UInt32.max) else { return nil }
+        if upperBound == 1 { return 0 }
+        let bound = UInt32(upperBound)
+        let limit = UInt32.max - (UInt32.max % bound)
+        while true {
+            guard let candidate = secureRandomUInt32() else { return nil }
+            if candidate < limit {
+                return Int(candidate % bound)
+            }
+        }
+    }
+
+    // MARK: Password
+
+    private static func pools(for options: PasswordOptions) -> [[Character]] {
+        var result: [[Character]] = []
+        if options.includeLowercase { result.append(lowercaseSet) }
+        if options.includeUppercase { result.append(uppercaseSet) }
+        if options.includeDigits { result.append(digitSet) }
+        if options.includeSymbols { result.append(symbolSet) }
+        return result
+    }
+
+    /// Returns a random password containing at least one character from every enabled class,
+    /// or `nil` when no class is enabled or the system RNG failed.
+    static func generatePassword(_ options: PasswordOptions) -> String? {
+        let selectedPools = pools(for: options)
+        guard !selectedPools.isEmpty else { return nil }
+
+        let length = min(max(options.length, max(selectedPools.count, passwordLengthRange.lowerBound)), 128)
+        let union = selectedPools.flatMap { $0 }
+
+        var chars: [Character] = []
+        chars.reserveCapacity(length)
+        for pool in selectedPools {
+            guard let idx = secureRandomIndex(upperBound: pool.count) else { return nil }
+            chars.append(pool[idx])
+        }
+        while chars.count < length {
+            guard let idx = secureRandomIndex(upperBound: union.count) else { return nil }
+            chars.append(union[idx])
+        }
+
+        // Fisher-Yates shuffle so the guaranteed characters are not in predictable positions.
+        var i = chars.count - 1
+        while i > 0 {
+            guard let j = secureRandomIndex(upperBound: i + 1) else { return nil }
+            chars.swapAt(i, j)
+            i -= 1
+        }
+        return String(chars)
+    }
+
+    static func passwordEntropyBits(_ options: PasswordOptions) -> Double {
+        let poolSize = pools(for: options).reduce(0) { $0 + $1.count }
+        guard poolSize > 1 else { return 0 }
+        let length = min(max(options.length, passwordLengthRange.lowerBound), 128)
+        return Double(length) * log2(Double(poolSize))
+    }
+
+    // MARK: Passphrase
+
+    static func generatePassphrase(_ options: PassphraseOptions) -> String? {
+        let count = min(max(options.wordCount, passphraseWordRange.lowerBound), passphraseWordRange.upperBound)
+        var words: [String] = []
+        for _ in 0..<count {
+            guard let idx = secureRandomIndex(upperBound: wordList.count) else { return nil }
+            let word = wordList[idx]
+            words.append(options.capitalize ? String(word.prefix(1)).uppercased() + String(word.dropFirst()) : word)
+        }
+        var phrase = words.joined(separator: options.separator)
+        if options.appendNumber {
+            guard let number = secureRandomIndex(upperBound: 100) else { return nil }
+            phrase += options.separator + String(number)
+        }
+        return phrase
+    }
+
+    static func passphraseEntropyBits(_ options: PassphraseOptions) -> Double {
+        let count = min(max(options.wordCount, passphraseWordRange.lowerBound), passphraseWordRange.upperBound)
+        var bits = Double(count) * log2(Double(wordList.count))
+        if options.appendNumber { bits += log2(100.0) }
+        return bits
+    }
+
+    /// Curated list of short, distinct, easy-to-type words (uniformly sampled; entropy is log2(count) per word).
+    static let wordList: [String] = [
+        "anchor", "apple", "arrow", "atlas", "autumn", "badge", "baker", "balloon", "bamboo", "banner",
+        "barrel", "basket", "beacon", "berry", "bicycle", "blanket", "blossom", "bonus", "border", "bottle",
+        "branch", "bridge", "bronze", "bubble", "bucket", "butter", "button", "cabin", "cactus", "camel",
+        "candle", "canvas", "canyon", "carpet", "castle", "cedar", "cellar", "chalk", "cherry", "circle",
+        "clover", "cobalt", "comet", "copper", "coral", "cotton", "cricket", "crystal", "curtain", "dagger",
+        "daisy", "dancer", "desert", "diamond", "dinner", "dolphin", "donkey", "dragon", "drizzle", "eagle",
+        "ember", "engine", "falcon", "feather", "fiddle", "finger", "flame", "forest", "fossil", "fountain",
+        "galaxy", "garden", "garlic", "gazelle", "ginger", "glacier", "goblet", "granite", "grape", "guitar",
+        "hammer", "harbor", "harvest", "hazel", "helmet", "heron", "hollow", "honey", "horizon", "island",
+        "ivory", "jacket", "jaguar", "jasmine", "jelly", "jungle", "kernel", "kettle", "kitten", "ladder",
+        "lagoon", "lantern", "laurel", "lemon", "lizard", "locket", "lotus", "magnet", "mango", "maple",
+        "marble", "meadow", "melody", "mirror", "monkey", "mosaic", "mountain", "muffin", "nectar", "needle",
+        "nickel", "noodle", "nutmeg", "oasis", "ocean", "olive", "onion", "orange", "orchid", "otter",
+        "oyster", "paddle", "palace", "panda", "paper", "parrot", "pebble", "pepper", "piano", "pigeon",
+        "pillow", "pirate", "planet", "pocket", "pollen", "pretzel", "pumpkin", "puzzle", "quartz", "rabbit",
+        "raccoon", "radish", "rainbow", "raven", "ribbon", "river", "rocket", "saddle", "salmon", "sandal",
+        "satin", "scarf", "shadow", "silver", "sketch", "spider", "spruce", "squirrel", "stable", "sunset",
+        "swallow", "tablet", "tangerine", "teapot", "thimble", "thunder", "ticket", "tiger", "timber", "tomato",
+        "trumpet", "tulip", "tunnel", "turtle", "umbrella", "valley", "velvet", "violin", "walnut", "walrus",
+        "whistle", "willow", "window", "winter", "wizard", "yellow", "zebra", "zephyr", "acorn", "alpine",
+        "amber", "aurora", "badger", "biscuit", "breeze", "buffalo", "cinder", "compass", "dawn", "ferry",
+        "fiddler", "gadget", "harp", "inlet", "jigsaw", "kayak", "lilac", "mallet", "nugget", "orbit",
+        "pepino", "quiver", "ripple", "sparrow", "tundra", "vortex",
+    ]
 }

@@ -42,6 +42,7 @@ extension PlaybackState: Equatable {
             && lhs.isShuffled == rhs.isShuffled
             && lhs.repeatMode == rhs.repeatMode
             && lhs.artwork == rhs.artwork
+            && lhs.volume == rhs.volume
             && lhs.isFavorite == rhs.isFavorite
     }
 }

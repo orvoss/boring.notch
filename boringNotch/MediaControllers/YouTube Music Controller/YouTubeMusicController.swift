@@ -17,6 +17,8 @@ final class YouTubeMusicController: MediaControllerProtocol {
     )
 
     private var artworkFetchTask: Task<Void, Never>?
+    /// Last artwork URL we requested, so artwork is only downloaded when it actually changes.
+    private var lastArtworkURL: String?
     
     var playbackStatePublisher: AnyPublisher<PlaybackState, Never> {
         $playbackState.eraseToAnyPublisher()
@@ -49,7 +51,7 @@ final class YouTubeMusicController: MediaControllerProtocol {
     private let authManager: YouTubeMusicAuthManager
     private var webSocketClient: YouTubeMusicWebSocketClient?
     
-    private var updateTimer: Timer?
+    private var updateTask: Task<Void, Never>?
     private var appStateObserver: Task<Void, Never>?
     private var reconnectDelay: TimeInterval = 1.0
     
@@ -63,6 +65,15 @@ final class YouTubeMusicController: MediaControllerProtocol {
         
         Task {
             await initializeIfAppActive()
+        }
+    }
+    
+    deinit {
+        appStateObserver?.cancel()
+        updateTask?.cancel()
+        artworkFetchTask?.cancel()
+        if let client = webSocketClient {
+            Task { await client.disconnect() }
         }
     }
     
@@ -183,14 +194,13 @@ final class YouTubeMusicController: MediaControllerProtocol {
             return
         }
         
-        Task { @MainActor in
-            stopPeriodicUpdates()
-            appStateObserver?.cancel()
-        }
+        // Keep `appStateObserver` alive so we notice when the app is launched again.
+        stopPeriodicUpdates()
         
+        let client = webSocketClient
+        webSocketClient = nil
         Task {
-            await webSocketClient?.disconnect()
-            webSocketClient = nil
+            await client?.disconnect()
         }
         
         resetPlaybackState()
@@ -322,16 +332,21 @@ final class YouTubeMusicController: MediaControllerProtocol {
         
         stopPeriodicUpdates()
         
-        updateTimer = Timer.scheduledTimer(withTimeInterval: configuration.updateInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                await self?.updatePlaybackInfo()
+        // A Task sleep loop doesn't depend on a RunLoop being active on the
+        // (cooperative) thread this runs on, unlike `Timer`.
+        let interval = configuration.updateInterval
+        updateTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled, let self else { break }
+                await self.updatePlaybackInfo()
             }
         }
     }
     
     private func stopPeriodicUpdates() {
-        updateTimer?.invalidate()
-        updateTimer = nil
+        updateTask?.cancel()
+        updateTask = nil
     }
 
     func pollPlaybackState() async {
@@ -436,26 +451,37 @@ final class YouTubeMusicController: MediaControllerProtocol {
 
         if newState != playbackState {
             playbackState = newState
+        }
 
+        // Only download artwork when the URL actually changed (not on every playback tick).
+        if let artworkURL = response.imageSrc,
+           artworkURL != lastArtworkURL,
+           let url = URL(string: artworkURL) {
+            lastArtworkURL = artworkURL
             artworkFetchTask?.cancel()
-            artworkFetchTask = nil
-
-            if let artworkURL = response.imageSrc,
-               let url = URL(string: artworkURL) {
-                artworkFetchTask = Task {
-                    do {
-                        let data = try await ImageService.shared.fetchImageData(from: url)
-                        await MainActor.run { [weak self] in
-                            self?.playbackState.artwork = data
-
-                        }
-                    } catch { /* ignore */ }
+            artworkFetchTask = Task { [weak self] in
+                do {
+                    let data = try await ImageService.shared.fetchImageData(from: url)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { [weak self] in
+                        guard let self, self.lastArtworkURL == artworkURL else { return }
+                        self.playbackState.artwork = data
+                    }
+                } catch {
+                    // Allow a retry on the next update if this download failed.
+                    await MainActor.run { [weak self] in
+                        guard let self, self.lastArtworkURL == artworkURL else { return }
+                        self.lastArtworkURL = nil
+                    }
                 }
             }
         }
     }
     
     private func resetPlaybackState() {
+        artworkFetchTask?.cancel()
+        artworkFetchTask = nil
+        lastArtworkURL = nil
         playbackState = PlaybackState(
             bundleIdentifier: configuration.bundleIdentifier,
             isPlaying: false

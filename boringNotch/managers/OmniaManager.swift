@@ -12,6 +12,7 @@ import AppKit
 import Combine
 import Defaults
 import Foundation
+import ImageIO
 import Network
 import os
 import SwiftUI
@@ -58,6 +59,8 @@ private struct OmniaReactionRecord: Codable, Sendable {
 private struct OmniaEditRecord: Codable, Sendable {
     let body: String
     let ts: Int64
+    /// Who sent the `m.replace` event. An edit only applies when this is the original message's sender.
+    let sender: String?
 }
 
 private struct OmniaCachedRoomState: Codable, Sendable {
@@ -84,6 +87,8 @@ private struct OmniaCachedRoomState: Codable, Sendable {
     let isPinned: Bool
     let fullyReadEventID: String?
     let lastActivityTs: Int64
+    /// Optional so caches written by older versions still decode.
+    let prevBatch: String?
 }
 
 private struct OmniaSyncCacheSnapshot: Codable, Sendable {
@@ -96,6 +101,113 @@ private struct OmniaSyncCacheSnapshot: Codable, Sendable {
     let directRoomIDs: [String]
     let accountData: OmniaAccountDataState
     let rooms: [OmniaCachedRoomState]
+    /// Optional so caches written by older versions still decode.
+    let invites: [OmniaInvite]?
+}
+
+// MARK: - Closed Notch State Slice
+
+/// The handful of values the closed notch needs, so `ContentView` can observe this instead of
+/// all of `OmniaManager`'s `@Published` properties (which change on every sync, typing event, etc).
+/// `OmniaManager` keeps it in sync and only publishes when a value actually changes.
+@MainActor
+final class OmniaClosedNotchState: ObservableObject {
+    /// `true` while the notch must not auto-close (the user is typing in omnia).
+    @Published fileprivate(set) var isKeepingNotchOpen: Bool = false
+    @Published fileprivate(set) var activeSneakPeek: OmniaSneakPeekItem? = nil
+    @Published fileprivate(set) var activeCallAlert: OmniaCallAlert? = nil
+    /// Unread messages across non-muted, non-snoozed chats.
+    @Published fileprivate(set) var unreadCount: Int = 0
+    /// Signed in, past the first sync and not currently failing.
+    @Published fileprivate(set) var isConnected: Bool = false
+    /// The verification code of `activeSneakPeek`, if it carries one.
+    @Published fileprivate(set) var activeVerificationCode: String? = nil
+    @Published fileprivate(set) var isSignedIn: Bool = false
+    /// The code most recently copied (drives the "Copied" state of the sneak peek).
+    @Published fileprivate(set) var copiedCode: String? = nil
+    @Published fileprivate(set) var sneakPeekAvatar: NSImage? = nil
+    @Published fileprivate(set) var accentColor: Color = OmniaBrand.purple
+
+    fileprivate init() {}
+
+    var shouldShowCall: Bool {
+        Defaults[.enableOmnia] && Defaults[.omniaShowCallAlerts] && activeCallAlert != nil
+    }
+
+    var shouldShowSneakPeek: Bool {
+        guard Defaults[.enableOmnia], let peek = activeSneakPeek else { return false }
+        if peek.verificationCode != nil && Defaults[.omniaShow2FABanner] {
+            return true
+        }
+        return Defaults[.omniaSneakPeekEnabled] && Defaults[.omniaClosedNotchMode] != .off
+    }
+
+    var shouldShowUnreadBadge: Bool {
+        Defaults[.enableOmnia]
+            && isSignedIn
+            && Defaults[.omniaClosedNotchMode] == .unreadWhenIdle
+            && unreadCount > 0
+    }
+
+    // Each setter only assigns (and so only publishes) on a real change.
+    fileprivate func apply(
+        isKeepingNotchOpen: Bool,
+        activeSneakPeek: OmniaSneakPeekItem?,
+        activeCallAlert: OmniaCallAlert?,
+        unreadCount: Int,
+        isConnected: Bool,
+        isSignedIn: Bool,
+        copiedCode: String?,
+        sneakPeekAvatar: NSImage?,
+        accentColor: Color
+    ) {
+        if self.isKeepingNotchOpen != isKeepingNotchOpen { self.isKeepingNotchOpen = isKeepingNotchOpen }
+        if self.activeSneakPeek != activeSneakPeek { self.activeSneakPeek = activeSneakPeek }
+        if self.activeCallAlert != activeCallAlert { self.activeCallAlert = activeCallAlert }
+        if self.unreadCount != unreadCount { self.unreadCount = unreadCount }
+        if self.isConnected != isConnected { self.isConnected = isConnected }
+        if self.isSignedIn != isSignedIn { self.isSignedIn = isSignedIn }
+        if self.copiedCode != copiedCode { self.copiedCode = copiedCode }
+        if self.sneakPeekAvatar !== sneakPeekAvatar { self.sneakPeekAvatar = sneakPeekAvatar }
+        if self.accentColor != accentColor { self.accentColor = accentColor }
+        let code = activeSneakPeek?.verificationCode
+        if activeVerificationCode != code { activeVerificationCode = code }
+    }
+}
+
+/// Asks the conversation view to focus its composer (e.g. from the closed-notch "Reply" pill).
+struct OmniaComposerFocusRequest: Equatable {
+    let chatID: String
+    let token: UUID = UUID()
+}
+
+/// Least-recently-used bookkeeping for the in-memory image caches.
+private struct OmniaLRUTracker {
+    private var counter: UInt64 = 0
+    private var stamps: [String: UInt64] = [:]
+
+    mutating func touch(_ key: String) {
+        counter &+= 1
+        stamps[key] = counter
+    }
+
+    mutating func remove(_ key: String) {
+        stamps.removeValue(forKey: key)
+    }
+
+    mutating func removeAll() {
+        stamps.removeAll()
+        counter = 0
+    }
+
+    func leastRecentlyUsed() -> String? {
+        stamps.min { $0.value < $1.value }?.key
+    }
+}
+
+/// `NSImage` isn't `Sendable`; images decoded off the main actor are handed over exactly once.
+private struct OmniaDecodedImage: @unchecked Sendable {
+    let image: NSImage
 }
 
 // MARK: - Manager
@@ -106,38 +218,65 @@ final class OmniaManager: ObservableObject {
 
     // MARK: Published State
 
-    @Published private(set) var isSignedIn: Bool = false
+    /// A tiny `ObservableObject` for `ContentView`'s closed-notch decisions, so it need not observe the whole manager.
+    let closedNotchState = OmniaClosedNotchState()
+
+    @Published private(set) var isSignedIn: Bool = false { didSet { syncClosedNotchState() } }
     @Published private(set) var signedInUserID: String? = nil
     @Published private(set) var homeserverURL: String = Defaults[.omniaHomeserverURL]
     @Published private(set) var isSyncing: Bool = false
-    @Published private(set) var hasCompletedInitialSync: Bool = false
-    @Published private(set) var connectionError: String? = nil
+    @Published private(set) var hasCompletedInitialSync: Bool = false { didSet { syncClosedNotchState() } }
+    @Published private(set) var connectionError: String? = nil { didSet { syncClosedNotchState() } }
 
     @Published private(set) var chats: [OmniaChat] = []
     @Published var selectedChatID: String? = nil
     @Published private(set) var activeMessages: [OmniaMessage] = []
-    @Published private(set) var isLoadingMessages: Bool = false
+    /// Rooms whose history is being fetched right now (per room, so one slow room never blocks another).
+    @Published private(set) var loadingMessageRoomIDs: Set<String> = []
+    @Published private(set) var isLoadingEarlierMessages: Bool = false
+    /// Whether the selected chat has older messages to show (cached or on the server).
+    @Published private(set) var canLoadEarlierMessages: Bool = false
 
-    @Published private(set) var totalUnreadCount: Int = 0
+    @Published private(set) var totalUnreadCount: Int = 0 { didSet { syncClosedNotchState() } }
     @Published private(set) var unreadChatCount: Int = 0
-    @Published private(set) var accountData: OmniaAccountDataState = OmniaAccountDataState()
+    @Published private(set) var accountData: OmniaAccountDataState = OmniaAccountDataState() {
+        didSet { syncClosedNotchState() }
+    }
 
-    @Published private(set) var activeCallAlert: OmniaCallAlert? = nil
-    @Published private(set) var activeSneakPeek: OmniaSneakPeekItem? = nil
-    @Published private(set) var avatarImages: [String: NSImage] = [:]
+    @Published private(set) var activeCallAlert: OmniaCallAlert? = nil { didSet { syncClosedNotchState() } }
+    @Published private(set) var activeSneakPeek: OmniaSneakPeekItem? = nil { didSet { syncClosedNotchState() } }
+    @Published private(set) var avatarImages: [String: NSImage] = [:] { didSet { syncClosedNotchState() } }
     @Published private(set) var mediaImages: [String: NSImage] = [:]
 
     @Published var activeFilter: OmniaInboxFilter = .unread
+    /// Free-text chat search; a non-empty query searches every chat regardless of `activeFilter`.
+    @Published var searchQuery: String = ""
+    /// The folder the chat list is narrowed to (`OmniaFolder.id`), or `nil` for no folder filter.
+    @Published var selectedFolderID: String? = nil
     @Published var drafts: [String: String] = [:]
     @Published var isComposing: Bool = false {
         didSet {
             let value = isComposing
             composingLock.withLock { $0 = value }
+            syncClosedNotchState()
         }
     }
     @Published private(set) var sendingRoomIDs: Set<String> = []
     @Published private(set) var sendError: String? = nil
-    @Published private(set) var copiedCodeFeedback: String? = nil
+    @Published private(set) var copiedCodeFeedback: String? = nil { didSet { syncClosedNotchState() } }
+
+    /// Pending room invitations (`rooms.invite`).
+    @Published private(set) var pendingInvites: [OmniaInvite] = []
+    @Published private(set) var processingInviteIDs: Set<String> = []
+    @Published private(set) var inviteError: String? = nil
+    /// Per chat ID: the message being replied to / edited (shown above the composer).
+    @Published private(set) var replyTargets: [String: OmniaMessage] = [:]
+    @Published private(set) var editTargets: [String: OmniaMessage] = [:]
+    /// Upload progress (0...1) by local echo transaction ID (`"local_<txnID>"` is the message ID).
+    @Published private(set) var uploadProgress: [String: Double] = [:]
+    @Published private(set) var composerFocusRequest: OmniaComposerFocusRequest? = nil
+    /// Cached `NSWorkspace` lookup; refreshed on app launches rather than from SwiftUI `body`.
+    @Published private(set) var isOmniaAppInstalled: Bool = false
 
     /// Thread-safe snapshot for non-`@MainActor` callers (e.g. `BoringViewModel.close()`).
     private nonisolated let composingLock = OSAllocatedUnfairLock(initialState: false)
@@ -155,6 +294,11 @@ final class OmniaManager: ObservableObject {
 
     // MARK: Internal Types
 
+    private enum LocalEchoState: Equatable {
+        case sending
+        case failed(String)
+    }
+
     private struct LocalEcho {
         let txnID: String
         let roomID: String
@@ -162,6 +306,15 @@ final class OmniaManager: ObservableObject {
         let msgtype: String
         let timestamp: Date
         var assignedEventID: String?
+        var assignedAt: Date? = nil
+        var state: LocalEchoState = .sending
+        var replyToEventID: String? = nil
+        var replyToBody: String? = nil
+        var replyToSender: String? = nil
+        /// Set for file/image echoes so a failed upload can be retried.
+        var fileURL: URL? = nil
+        /// `true` when `fileURL` is a temporary file we created (pasted image), deleted once done.
+        var isTemporaryFile: Bool = false
     }
 
     private struct RoomState {
@@ -193,12 +346,26 @@ final class OmniaManager: ObservableObject {
         var typingUserIDs: [String] = []
         var lastActivityTs: Int64 = 0
         var hasFetchedHistory: Bool = false
+        /// Token to paginate backwards from (`timeline.prev_batch` or the last `/messages` `end`).
+        var prevBatch: String?
+        /// Set once `/messages` reports the start of the room.
+        var hasReachedStart: Bool = false
+        /// A limited sync dropped events between our last known event and the newest chunk.
+        var needsBackfill: Bool = false
+
+        /// Members that are currently in the room. Left, kicked and banned users stay in `members`
+        /// only so older messages keep their sender's display name.
+        var activeMemberIDs: [String] {
+            members.compactMap { $0.value.membership == "join" ? $0.key : nil }.sorted()
+        }
     }
 
     // MARK: Private Properties
 
     private var credentials: OmniaCredentials?
     private var syncTask: Task<Void, Never>?
+    /// Bumped whenever a sync loop starts or is stopped, so an exiting loop never clears its successor's task.
+    private var syncGeneration: UInt64 = 0
     private var nextBatch: String?
     private var syncFilterID: String?
     private var hasSyncedWithServerSinceLaunch: Bool = false
@@ -207,8 +374,32 @@ final class OmniaManager: ObservableObject {
     private var directRoomIDs: Set<String> = []
     private var inFlightAvatars: Set<String> = []
     private var inFlightMedia: Set<String> = []
+    private var inFlightDownloads: [String: Task<URL?, Never>] = [:]
     private let maxCachedAvatars = 150
     private let maxCachedMedia = 60
+    private var avatarLRU = OmniaLRUTracker()
+    private var mediaLRU = OmniaLRUTracker()
+    /// MXC URLs that failed to load, retried only after `failedMXCTTL` (stops retry storms).
+    private var failedMXCUntil: [String: Date] = [:]
+    private let failedMXCTTL: TimeInterval = 300
+    private var diskWritesSincePrune = 0
+
+    private static let defaultMessageWindow = 30
+    private static let messageWindowStep = 30
+    /// How many messages of the selected chat are shown (grows with "Load earlier messages").
+    private var activeMessageWindow = OmniaManager.defaultMessageWindow
+    private var hasMoreLocalMessages = false
+    private var gapBackfillRoomIDs: Set<String> = []
+    private var deliveringTxnIDs: Set<String> = []
+    private var uploadTasks: [String: Task<String, Error>] = [:]
+    private var cancelledLocalReactionIDs: Set<String> = []
+    private var sendRoomOverrides: [String: String] = [:]
+    private var editReturnDrafts: [String: String] = [:]
+    private var verificationCodeCache: [String: (body: String, code: String?)] = [:]
+    private var echoMaintenanceTask: Task<Void, Never>?
+    private var inviteErrorClearTask: Task<Void, Never>?
+    private var resignKeyCheckTask: Task<Void, Never>?
+    private var focusedFieldOwners: Set<String> = []
 
     private var sendingCountsByRoom: [String: Int] = [:]
     private var lastTypingSentAt: [String: Date] = [:]
@@ -230,16 +421,84 @@ final class OmniaManager: ObservableObject {
     private var cancellables: Set<AnyCancellable> = []
 
     private let omniaBundleID = "au.dominicrichards.omnia"
-    private static let maxCachedEventsPerRoom = 60
+    /// Kept in memory per room (older ones are dropped; "Load earlier messages" can fetch them again).
+    private static let maxCachedEventsPerRoom = 400
     private static let maxPersistedEventsPerRoom = 10
+    private static let maxMembersPerRoom = 300
+    private static let maxTrackedReactionTargets = 400
+    private static let maxRedactedIDsPerRoom = 800
+
+    // Disk cache budgets (oldest files are deleted first).
+    private nonisolated static let avatarCacheFolder = "omnia-avatars"
+    private nonisolated static let mediaCacheFolder = "omnia-media"
+    private nonisolated static let filesCacheFolder = "omnia-files"
+    private nonisolated static let diskCacheBudgets: [(folder: String, maxBytes: Int64)] = [
+        ("omnia-avatars", 24 * 1024 * 1024),
+        ("omnia-media", 96 * 1024 * 1024),
+        ("omnia-files", 256 * 1024 * 1024)
+    ]
 
     // MARK: Init
 
     private init() {
         activeFilter = Defaults[.omniaDefaultFilter] == .all ? .all : .unread
+        refreshOmniaAppInstalled()
         observeDefaults()
         observeSystemEvents()
         restoreSessionIfPossible()
+        Task.detached(priority: .background) {
+            Self.pruneDiskCaches()
+        }
+    }
+
+    /// Pushes the few values the closed notch needs into `closedNotchState` (publishes only on change).
+    private func syncClosedNotchState() {
+        let avatar = activeSneakPeek?.avatarMXC.flatMap { avatarImages[$0] }
+        closedNotchState.apply(
+            isKeepingNotchOpen: isComposing,
+            activeSneakPeek: activeSneakPeek,
+            activeCallAlert: activeCallAlert,
+            unreadCount: totalUnreadCount,
+            isConnected: isSignedIn && hasCompletedInitialSync && connectionError == nil,
+            isSignedIn: isSignedIn,
+            copiedCode: copiedCodeFeedback,
+            sneakPeekAvatar: avatar,
+            accentColor: OmniaBrand.color(fromHex: accountData.appearanceAccent) ?? OmniaBrand.purple
+        )
+    }
+
+    private func refreshOmniaAppInstalled() {
+        let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: omniaBundleID) != nil
+        if isOmniaAppInstalled != installed {
+            isOmniaAppInstalled = installed
+        }
+    }
+
+    private func handleApplicationLaunched(bundleID: String?) {
+        // The omnia app may have just been installed; re-check only when it could change the answer.
+        if !isOmniaAppInstalled || bundleID == omniaBundleID {
+            refreshOmniaAppInstalled()
+        }
+    }
+
+    private func handleAppResignedActive() {
+        if isComposing {
+            endComposing()
+        }
+    }
+
+    /// Cmd+Tab away from the (non-activating) notch panel: end composing unless one of our own
+    /// windows (a popover, the file picker) took over key status.
+    private func handleWindowResignedKey(_ window: NSWindow) {
+        guard isComposing, window is BoringNotchWindow || window is BoringNotchSkyLightWindow else { return }
+        resignKeyCheckTask?.cancel()
+        resignKeyCheckTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled else { return }
+            if self.isComposing && NSApp.keyWindow == nil {
+                self.endComposing()
+            }
+        }
     }
 
     private func isCurrentSession(_ creds: OmniaCredentials) -> Bool {
@@ -296,6 +555,37 @@ final class OmniaManager: ObservableObject {
             }
             .store(in: &cancellables)
 
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .sink { [weak self] notification in
+                let launched = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let bundleID = launched?.bundleIdentifier
+                Task { @MainActor [weak self] in
+                    self?.handleApplicationLaunched(bundleID: bundleID)
+                }
+            }
+            .store(in: &cancellables)
+
+        // A stuck `isComposing` keeps the notch open and the panel key: end it when focus leaves the app.
+        NotificationCenter.default
+            .publisher(for: NSApplication.didResignActiveNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleAppResignedActive()
+                }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default
+            .publisher(for: NSWindow.didResignKeyNotification)
+            .sink { [weak self] notification in
+                guard let window = notification.object as? NSWindow else { return }
+                Task { @MainActor [weak self] in
+                    self?.handleWindowResignedKey(window)
+                }
+            }
+            .store(in: &cancellables)
+
         if Defaults[.enableOmnia] {
             startNetworkMonitor()
         }
@@ -342,30 +632,60 @@ final class OmniaManager: ObservableObject {
 
     // MARK: Computed Helpers
 
-    var isOmniaAppInstalled: Bool {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: omniaBundleID) != nil
-    }
-
     var selectedChat: OmniaChat? {
         guard let selectedChatID else { return nil }
         return chats.first { $0.id == selectedChatID }
     }
 
+    /// Whether the selected chat is loading history (per-room flags, so unrelated rooms never show a spinner).
+    var isLoadingMessages: Bool {
+        guard let chat = selectedChat else { return false }
+        return chat.memberRoomIDs.contains { loadingMessageRoomIDs.contains($0) }
+    }
+
     var filteredChats: [OmniaChat] {
         let now = Date()
-        switch activeFilter {
-        case .unread:
-            return chats.filter { chat in
-                guard chat.isUnread else { return false }
-                if let snoozedUntil = chat.snoozedUntil, snoozedUntil > now {
-                    return false
-                }
-                return true
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var result: [OmniaChat]
+        if !query.isEmpty {
+            // Searching looks through every chat, not just the active filter.
+            result = chats.filter { chat in
+                chat.displayName.localizedCaseInsensitiveContains(query)
+                    || (chat.lastMessage.map { !$0.isEncrypted && $0.body.localizedCaseInsensitiveContains(query) } ?? false)
             }
-        case .all:
-            return chats
-        case .codes:
-            return chats.filter { $0.verificationCode != nil }
+        } else {
+            switch activeFilter {
+            case .unread:
+                result = chats.filter { chat in
+                    guard chat.isUnread else { return false }
+                    if let snoozedUntil = chat.snoozedUntil, snoozedUntil > now {
+                        return false
+                    }
+                    return true
+                }
+            case .all:
+                result = chats
+            case .codes:
+                result = chats.filter { $0.verificationCode != nil }
+            }
+        }
+
+        if let folderID = selectedFolderID,
+           let folder = accountData.folders.first(where: { $0.id == folderID }) {
+            let folderRoomIDs = Set(folder.roomIDs)
+            result = result.filter { chat in
+                chat.memberRoomIDs.contains { folderRoomIDs.contains($0) }
+            }
+        }
+        return result
+    }
+
+    /// Folders worth showing as filter pills (named, not hidden).
+    var visibleFolders: [OmniaFolder] {
+        accountData.folders.filter { folder in
+            !accountData.hiddenFolderIDs.contains(folder.id)
+                && !folder.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
     }
 
@@ -448,6 +768,9 @@ final class OmniaManager: ObservableObject {
         snoozeWakeTask?.cancel()
         saveCacheTask?.cancel()
         reconnectDebounceTask?.cancel()
+        resignKeyCheckTask?.cancel()
+        echoMaintenanceTask?.cancel()
+        echoMaintenanceTask = nil
         for task in typingStopTasks.values { task.cancel() }
         typingStopTasks.removeAll()
         lastTypingSentAt.removeAll()
@@ -500,6 +823,10 @@ final class OmniaManager: ObservableObject {
             Defaults[.omniaSavedSyncFilter] = nil
         }
         resetRoomState()
+        // Never show the previous account's avatars or media to the new one.
+        Task.detached(priority: .utility) {
+            Self.purgeDiskCaches()
+        }
 
         credentials = creds
         isSignedIn = true
@@ -531,6 +858,11 @@ final class OmniaManager: ObservableObject {
         connectionError = nil
         resetRoomState()
 
+        // Also remove everything cached on disk: avatars, thumbnails, downloaded media, pasted images.
+        await Task.detached(priority: .utility) {
+            Self.purgeDiskCaches()
+        }.value
+
         if let existing {
             await OmniaMatrixService.logout(credentials: existing)
         }
@@ -557,8 +889,37 @@ final class OmniaManager: ObservableObject {
         typingStopTasks.removeAll()
         avatarImages.removeAll()
         mediaImages.removeAll()
+        avatarLRU.removeAll()
+        mediaLRU.removeAll()
+        failedMXCUntil.removeAll()
         inFlightAvatars.removeAll()
         inFlightMedia.removeAll()
+        for task in inFlightDownloads.values { task.cancel() }
+        inFlightDownloads.removeAll()
+        for task in uploadTasks.values { task.cancel() }
+        uploadTasks.removeAll()
+        uploadProgress.removeAll()
+        deliveringTxnIDs.removeAll()
+        cancelledLocalReactionIDs.removeAll()
+        gapBackfillRoomIDs.removeAll()
+        loadingMessageRoomIDs.removeAll()
+        isLoadingEarlierMessages = false
+        canLoadEarlierMessages = false
+        hasMoreLocalMessages = false
+        activeMessageWindow = Self.defaultMessageWindow
+        pendingInvites = []
+        processingInviteIDs.removeAll()
+        inviteError = nil
+        replyTargets.removeAll()
+        editTargets.removeAll()
+        editReturnDrafts.removeAll()
+        sendRoomOverrides.removeAll()
+        verificationCodeCache.removeAll()
+        composerFocusRequest = nil
+        searchQuery = ""
+        selectedFolderID = nil
+        echoMaintenanceTask?.cancel()
+        echoMaintenanceTask = nil
         sendError = nil
         snoozeWakeTask?.cancel()
         snoozeWakeTask = nil
@@ -579,6 +940,9 @@ final class OmniaManager: ObservableObject {
         guard syncTask == nil, let initialCreds = credentials, Defaults[.enableOmnia] else { return }
         isSyncing = true
         connectionError = nil
+
+        syncGeneration &+= 1
+        let generation = syncGeneration
 
         syncTask = Task { [weak self] in
             guard let self else { return }
@@ -606,8 +970,7 @@ final class OmniaManager: ObservableObject {
                 }.value
 
                 guard !Task.isCancelled, self.isCurrentSession(initialCreds) else {
-                    self.isSyncing = false
-                    self.syncTask = nil
+                    self.finishSyncLoop(generation: generation)
                     return
                 }
 
@@ -617,12 +980,14 @@ final class OmniaManager: ObservableObject {
             }
 
             while !Task.isCancelled {
-                guard let currentCreds = self.credentials, Defaults[.enableOmnia] else { break }
+                guard generation == self.syncGeneration,
+                      let currentCreds = self.credentials, Defaults[.enableOmnia] else { break }
 
                 do {
                     if self.syncFilterID == nil {
                         let newFilterID = try await OmniaMatrixService.createSyncFilter(credentials: currentCreds)
-                        guard !Task.isCancelled, self.isCurrentSession(currentCreds) else { break }
+                        guard !Task.isCancelled, generation == self.syncGeneration,
+                              self.isCurrentSession(currentCreds) else { break }
                         self.syncFilterID = newFilterID
                         Defaults[.omniaSavedSyncFilter] = OmniaSavedSyncFilter(
                             homeserverURL: currentCreds.homeserverURL,
@@ -638,21 +1003,22 @@ final class OmniaManager: ObservableObject {
                         filterID: self.syncFilterID,
                         timeoutMs: 30000
                     )
-                    guard !Task.isCancelled, self.isCurrentSession(currentCreds) else { break }
+                    guard !Task.isCancelled, generation == self.syncGeneration,
+                          self.isCurrentSession(currentCreds) else { break }
 
                     backoffSeconds = 2.0
-                    self.connectionError = nil
+                    if self.connectionError != nil { self.connectionError = nil }
                     self.applySyncResponse(response, credentials: currentCreds)
                 } catch is CancellationError {
                     break
                 } catch OmniaMatrixError.unauthorized {
-                    guard self.isCurrentSession(currentCreds) else { break }
+                    guard generation == self.syncGeneration, self.isCurrentSession(currentCreds) else { break }
                     self.connectionError = "Session expired — sign in again in Settings"
-                    self.isSyncing = false
-                    self.syncTask = nil
+                    self.finishSyncLoop(generation: generation)
                     return
                 } catch {
-                    guard !Task.isCancelled, self.isCurrentSession(currentCreds) else { break }
+                    guard !Task.isCancelled, generation == self.syncGeneration,
+                          self.isCurrentSession(currentCreds) else { break }
                     // If filter or cached `since` token was rejected (e.g. 400/404), recreate next iteration
                     if case OmniaMatrixError.httpStatus(let code, _) = error, code == 400 || code == 404 {
                         self.syncFilterID = nil
@@ -670,12 +1036,19 @@ final class OmniaManager: ObservableObject {
                 }
             }
 
-            self.isSyncing = false
-            self.syncTask = nil
+            self.finishSyncLoop(generation: generation)
         }
     }
 
+    /// Clears the loop's bookkeeping, but only if no newer loop (or stop) has superseded this one.
+    private func finishSyncLoop(generation: UInt64) {
+        guard generation == syncGeneration else { return }
+        syncTask = nil
+        isSyncing = false
+    }
+
     private func stopSyncLoop() {
+        syncGeneration &+= 1
         syncTask?.cancel()
         syncTask = nil
         isSyncing = false
@@ -714,9 +1087,11 @@ final class OmniaManager: ObservableObject {
             room.isPinned = cached.isPinned
             room.fullyReadEventID = cached.fullyReadEventID
             room.lastActivityTs = cached.lastActivityTs
+            room.prevBatch = cached.prevBatch
             restoredRooms[cached.roomID] = room
         }
         rooms = restoredRooms
+        pendingInvites = snapshot.invites ?? []
         hasCompletedInitialSync = true
         rebuildChatsAndSelection()
         scheduleNextSnoozeWake()
@@ -771,7 +1146,11 @@ final class OmniaManager: ObservableObject {
                 isMarkedUnread: room.isMarkedUnread,
                 isPinned: room.isPinned,
                 fullyReadEventID: room.fullyReadEventID,
-                lastActivityTs: room.lastActivityTs
+                lastActivityTs: room.lastActivityTs,
+                // Not persisted: the cache keeps only the newest few events, so an older token would
+                // make pagination skip the events in between. It is re-established from the next sync
+                // chunk or the newest `/messages` page.
+                prevBatch: nil
             )
         }
 
@@ -782,7 +1161,8 @@ final class OmniaManager: ObservableObject {
             nextBatch: nextBatch,
             directRoomIDs: Array(directRoomIDs),
             accountData: accountData,
-            rooms: cachedRooms
+            rooms: cachedRooms,
+            invites: pendingInvites
         )
     }
 
@@ -818,6 +1198,8 @@ final class OmniaManager: ObservableObject {
 
         var didMutateChats = wasInitialSync
         var didMutatePersistentState = wasInitialSync || batchChanged
+        var typingOnlyRoomIDs: Set<String> = []
+        var roomsWithGap: [String] = []
 
         // 1. Global account data
         if !response.globalAccountData.isEmpty {
@@ -841,7 +1223,14 @@ final class OmniaManager: ObservableObject {
                     didMutateChats = true
                     didMutatePersistentState = true
                 }
+                sendRoomOverrides = sendRoomOverrides.filter { $0.value != leftID }
             }
+        }
+
+        // 2b. Invitations (a room that is now joined or left is no longer an invite)
+        let resolvedRoomIDs = Set(response.joinedRooms.map(\.roomID)).union(response.leftRoomIDs)
+        if applyInvites(response.invites, resolvedRoomIDs: resolvedRoomIDs) {
+            didMutatePersistentState = true
         }
 
         // 3. Joined rooms
@@ -853,6 +1242,21 @@ final class OmniaManager: ObservableObject {
             let myID = creds.userID
             var roomChanged = isNewRoom
             var roomPersistentChanged = isNewRoom
+            var roomTypingChanged = false
+
+            // Pagination token: a limited chunk (or a room we have no token for) restarts it at this chunk.
+            if let prev = joined.prevBatch, !prev.isEmpty,
+               isNewRoom || joined.limited || room.prevBatch == nil, room.prevBatch != prev {
+                room.prevBatch = prev
+                room.hasReachedStart = false
+                roomPersistentChanged = true
+            }
+            // A limited incremental sync dropped events between our newest event and this chunk.
+            if joined.limited, !isNewRoom, !wasInitialSync {
+                room.needsBackfill = true
+                roomsWithGap.append(joined.roomID)
+                roomPersistentChanged = true
+            }
 
             // Summary
             if !joined.heroes.isEmpty && room.heroes != joined.heroes {
@@ -923,7 +1327,7 @@ final class OmniaManager: ObservableObject {
                     let filtered = users.filter { $0 != myID }
                     if room.typingUserIDs != filtered {
                         room.typingUserIDs = filtered
-                        roomChanged = true
+                        roomTypingChanged = true
                     }
                 }
             }
@@ -946,23 +1350,39 @@ final class OmniaManager: ObservableObject {
                 roomPersistentChanged = true
             }
 
-            if roomChanged || roomPersistentChanged {
+            if roomChanged || roomPersistentChanged || roomTypingChanged {
                 rooms[joined.roomID] = room
             }
             if roomChanged {
                 didMutateChats = true
+            } else if roomTypingChanged {
+                typingOnlyRoomIDs.insert(joined.roomID)
             }
             if roomPersistentChanged {
                 didMutatePersistentState = true
             }
         }
 
-        // 4. Recompute chats and active messages only when chat-visible state changed
-        hasCompletedInitialSync = true
+        // 4. Recompute chats and active messages only when chat-visible state changed.
+        //    Typing-only updates patch just the affected chats instead of rebuilding the whole list.
+        if !hasCompletedInitialSync { hasCompletedInitialSync = true }
         hasSyncedWithServerSinceLaunch = true
         if didMutateChats {
             rebuildChatsAndSelection()
             scheduleNextSnoozeWake()
+        } else if !typingOnlyRoomIDs.isEmpty {
+            patchChats(forRoomIDs: typingOnlyRoomIDs)
+        }
+
+        // 4b. Fill gaps left by limited syncs for rooms the user is looking at or that have unread messages
+        for roomID in roomsWithGap {
+            guard let room = rooms[roomID] else { continue }
+            let isSelected = selectedChat?.memberRoomIDs.contains(roomID) ?? false
+            if isSelected || room.notificationCount > 0 || room.isMarkedUnread {
+                Task { [weak self] in
+                    await self?.fillGap(roomID: roomID, credentials: creds)
+                }
+            }
         }
 
         // 5. Sneak peeks for newly arrived live incoming messages
@@ -1026,13 +1446,36 @@ final class OmniaManager: ObservableObject {
             let membership = event.content["membership"]?.stringValue ?? "leave"
             let displayName = event.content["displayname"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
             let avatar = event.content["avatar_url"]?.stringValue
+            // Left, kicked and banned users keep an entry (so older messages still show their name),
+            // but only `membership == "join"` counts as an active member (see `RoomState.activeMemberIDs`).
             room.members[userID] = OmniaMemberInfo(
                 displayName: (displayName?.isEmpty == false) ? displayName : nil,
                 avatarMXC: (avatar?.hasPrefix("mxc://") == true) ? avatar : nil,
                 membership: membership
             )
+            capMembers(&room)
         default:
             break
+        }
+    }
+
+    /// Bounds `members` (large groups with lazy loading can still send hundreds of member events).
+    private func capMembers(_ room: inout RoomState) {
+        guard room.members.count > Self.maxMembersPerRoom else { return }
+        var protected = Set<String>(room.heroes)
+        for event in room.eventsByID.values {
+            if let sender = event.sender { protected.insert(sender) }
+        }
+        if let myID = credentials?.userID { protected.insert(myID) }
+        // Drop users who are no longer in the room first, then anyone not needed for names or networks.
+        for (userID, info) in room.members where info.membership != "join" && !protected.contains(userID) {
+            room.members.removeValue(forKey: userID)
+        }
+        if room.members.count > Self.maxMembersPerRoom {
+            for userID in room.members.keys where !protected.contains(userID) && !OmniaNetwork.isBridgeBot(userID) {
+                room.members.removeValue(forKey: userID)
+                if room.members.count <= Self.maxMembersPerRoom { break }
+            }
         }
     }
 
@@ -1047,6 +1490,23 @@ final class OmniaManager: ObservableObject {
                 room.eventsByID.removeValue(forKey: droppedID)
             }
             room.timelineOrder.removeFirst(overflow)
+        }
+        pruneAuxiliaryMaps(&room)
+        capMembers(&room)
+    }
+
+    /// Keeps reactions, edits and redaction markers bounded: they are only useful for events we still hold.
+    private func pruneAuxiliaryMaps(_ room: inout RoomState) {
+        if room.reactionsByTarget.count > Self.maxTrackedReactionTargets
+            || room.editsByTarget.count > Self.maxTrackedReactionTargets {
+            let known = room.eventsByID
+            room.reactionsByTarget = room.reactionsByTarget.filter { known[$0.key] != nil }
+            room.editsByTarget = room.editsByTarget.filter { known[$0.key] != nil }
+            room.reactionTargetByEventID = room.reactionTargetByEventID.filter { known[$0.value] != nil }
+        }
+        if room.redactedEventIDs.count > Self.maxRedactedIDsPerRoom {
+            let keep = Set(room.eventsByID.keys).union(room.reactionTargetByEventID.keys)
+            room.redactedEventIDs = room.redactedEventIDs.intersection(keep)
         }
     }
 
@@ -1101,11 +1561,16 @@ final class OmniaManager: ObservableObject {
                relatesTo["rel_type"]?.stringValue == "m.replace",
                let targetID = relatesTo["event_id"]?.stringValue,
                let newBody = event.content["m.new_content"]?["body"]?.stringValue {
-                let ts = event.originServerTs ?? 0
-                if let existing = room.editsByTarget[targetID], existing.ts > ts {
+                // Only the original sender may edit a message: a different sender's m.replace is spoofing.
+                guard let editor = event.sender else { return false }
+                if let originalEvent = room.eventsByID[targetID], originalEvent.sender != editor {
                     return false
                 }
-                room.editsByTarget[targetID] = OmniaEditRecord(body: newBody, ts: ts)
+                let ts = event.originServerTs ?? 0
+                if let existing = room.editsByTarget[targetID], existing.ts > ts, existing.sender == editor {
+                    return false
+                }
+                room.editsByTarget[targetID] = OmniaEditRecord(body: newBody, ts: ts, sender: editor)
                 return false
             }
 
@@ -1290,7 +1755,10 @@ final class OmniaManager: ObservableObject {
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
         }
 
-        chats = builtChats
+        // Only publish when something actually changed, so SwiftUI doesn't re-render for no-op rebuilds.
+        if builtChats != chats {
+            chats = builtChats
+        }
 
         // Unread totals (non-muted, non-snoozed visible chats)
         let now = Date()
@@ -1303,23 +1771,39 @@ final class OmniaManager: ObservableObject {
             chatTotal += 1
             msgTotal += max(1, chat.unreadCount)
         }
-        unreadChatCount = chatTotal
-        totalUnreadCount = msgTotal
+        if unreadChatCount != chatTotal { unreadChatCount = chatTotal }
+        if totalUnreadCount != msgTotal { totalUnreadCount = msgTotal }
 
         // Maintain selection or auto-select first visible chat
         if let current = selectedChatID, builtChats.contains(where: { $0.id == current }) {
             rebuildActiveMessages()
         } else {
             let nextSelection = filteredChats.first?.id ?? builtChats.first?.id
-            selectedChatID = nextSelection
+            if selectedChatID != nextSelection {
+                selectedChatID = nextSelection
+            }
             rebuildActiveMessages()
         }
 
-        // Prefetch avatars for top visible chats
-        for chat in builtChats.prefix(20) {
-            if let mxc = chat.avatarMXC {
-                requestAvatar(for: mxc)
-            }
+        // Avatars load lazily as chat rows appear (see `loadAvatarIfNeeded(for:)`), for every chat.
+        scheduleEchoMaintenanceIfNeeded()
+    }
+
+    /// Rebuilds only the chats containing `roomIDs` in place (typing indicators don't affect order or totals).
+    private func patchChats(forRoomIDs roomIDs: Set<String>) {
+        let myID = credentials?.userID ?? ""
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var updated = chats
+        var changed = false
+        for roomID in roomIDs {
+            guard let index = updated.firstIndex(where: { $0.memberRoomIDs.contains(roomID) }),
+                  let rebuilt = buildChat(memberRoomIDs: updated[index].memberRoomIDs, myUserID: myID, nowMs: nowMs),
+                  rebuilt != updated[index] else { continue }
+            updated[index] = rebuilt
+            changed = true
+        }
+        if changed {
+            chats = updated
         }
     }
 
@@ -1350,7 +1834,7 @@ final class OmniaManager: ObservableObject {
         // If omnia's room map explicitly lists a network for it, it's a real bridged portal
         if accountData.roomMap[room.roomID]?.omniaNetwork != nil { return false }
 
-        let otherMembers = room.members.keys.filter { $0 != myUserID }
+        let otherMembers = room.activeMemberIDs.filter { $0 != myUserID }
         let otherHeroes = room.heroes.filter { $0 != myUserID }
         let candidates = !otherHeroes.isEmpty ? otherHeroes : otherMembers
         guard !candidates.isEmpty else { return false }
@@ -1413,6 +1897,11 @@ final class OmniaManager: ObservableObject {
             directRoomIDs.contains(state.roomID) || (state.joinedMemberCount ?? 0) == 2
         }
 
+        // The user can pin the send target of a merged chat with the network switcher.
+        if let override = sendRoomOverrides[mainRoom.roomID], memberRoomIDs.contains(override), rooms[override] != nil {
+            bestSendRoomID = override
+        }
+
         let sendRoom = rooms[bestSendRoomID] ?? mainRoom
         let isEncryptedRoom = sendRoom.isEncrypted
 
@@ -1460,7 +1949,7 @@ final class OmniaManager: ObservableObject {
            !last.isEncrypted {
             let isRecent = Date().timeIntervalSince(last.timestamp) <= 30 * 60
             if isRecent || unreadCount > 0 || isMarkedUnread {
-                verificationCode = OmniaVerificationCodes.code(in: last.body)
+                verificationCode = cachedVerificationCode(for: last)
             }
         }
 
@@ -1511,7 +2000,7 @@ final class OmniaManager: ObservableObject {
         for uid in room.heroes where uid != myUserID {
             if let net = OmniaNetwork.fromUserID(uid) { return net }
         }
-        for uid in room.members.keys where uid != myUserID && !OmniaNetwork.isBridgeBot(uid) {
+        for uid in room.activeMemberIDs where uid != myUserID && !OmniaNetwork.isBridgeBot(uid) {
             if let net = OmniaNetwork.fromUserID(uid) { return net }
         }
         return nil
@@ -1541,7 +2030,7 @@ final class OmniaManager: ObservableObject {
                 let names = heroIDs.prefix(2).map { displayNameForUser($0, in: main) }
                 return names.joined(separator: ", ")
             }
-            let otherMembers = main.members.keys.filter { $0 != myUserID && !OmniaNetwork.isBridgeBot($0) }
+            let otherMembers = main.activeMemberIDs.filter { $0 != myUserID && !OmniaNetwork.isBridgeBot($0) }
             if !otherMembers.isEmpty {
                 let names = otherMembers.prefix(2).map { displayNameForUser($0, in: main) }
                 return names.joined(separator: ", ")
@@ -1569,9 +2058,10 @@ final class OmniaManager: ObservableObject {
                     return mxc
                 }
             }
-            if state.members.count <= 3 {
-                for (uid, info) in state.members where uid != myUserID && !OmniaNetwork.isBridgeBot(uid) {
-                    if let mxc = info.avatarMXC {
+            let active = state.activeMemberIDs
+            if active.count <= 3 {
+                for uid in active where uid != myUserID && !OmniaNetwork.isBridgeBot(uid) {
+                    if let mxc = state.members[uid]?.avatarMXC {
                         return mxc
                     }
                 }
@@ -1607,14 +2097,35 @@ final class OmniaManager: ObservableObject {
     }
 
     private func latestDisplayableMessage(in room: RoomState, myUserID: String) -> OmniaMessage? {
-        if let echo = room.localEchoes.last {
-            return makeMessage(from: echo, myUserID: myUserID)
-        }
+        var latest: OmniaMessage? = nil
         for eventID in room.timelineOrder.reversed() {
             guard let event = room.eventsByID[eventID] else { continue }
-            return makeMessage(from: event, in: room, myUserID: myUserID)
+            latest = makeMessage(from: event, in: room, myUserID: myUserID)
+            break
         }
-        return nil
+        // A pending/failed local echo only leads the preview while it is genuinely the newest message.
+        if let echo = room.localEchoes.max(by: { $0.timestamp < $1.timestamp }) {
+            let echoMessage = makeMessage(from: echo, myUserID: myUserID)
+            if let current = latest {
+                if echoMessage.timestamp >= current.timestamp { return echoMessage }
+                return current
+            }
+            return echoMessage
+        }
+        return latest
+    }
+
+    /// 2FA code detection is a regex scan; remember the result per message so unrelated rebuilds don't repeat it.
+    private func cachedVerificationCode(for message: OmniaMessage) -> String? {
+        if let hit = verificationCodeCache[message.id], hit.body == message.body {
+            return hit.code
+        }
+        if verificationCodeCache.count > 400 {
+            verificationCodeCache.removeAll(keepingCapacity: true)
+        }
+        let code = OmniaVerificationCodes.code(in: message.body)
+        verificationCodeCache[message.id] = (body: message.body, code: code)
+        return code
     }
 
     private func makeMessage(from event: MatrixRawEvent, in room: RoomState, myUserID: String) -> OmniaMessage {
@@ -1628,15 +2139,19 @@ final class OmniaManager: ObservableObject {
             ? "m.sticker"
             : (event.content["msgtype"]?.stringValue ?? (isEncrypted ? "m.encrypted" : "m.text"))
 
-        let rawBody = room.editsByTarget[eventID]?.body ?? (event.content["body"]?.stringValue ?? "")
+        // An edit only counts when the editor is the original sender (checked again here, not just on ingest).
+        let verifiedEdit = verifiedEditBody(for: event, eventID: eventID, in: room)
+        let rawBody = verifiedEdit ?? (event.content["body"]?.stringValue ?? "")
         let (cleanBody, fallbackReplyBody) = stripMatrixReplyFallback(rawBody)
 
         // Reply-to resolution
         var replyBody: String? = fallbackReplyBody
         var replySender: String? = nil
-        if let replyID = event.content["m.relates_to"]?["m.in_reply_to"]?["event_id"]?.stringValue,
+        let replyEventID = event.content["m.relates_to"]?["m.in_reply_to"]?["event_id"]?.stringValue
+        if let replyID = replyEventID,
            let target = room.eventsByID[replyID] {
-            let targetBody = room.editsByTarget[replyID]?.body ?? (target.content["body"]?.stringValue ?? "")
+            let targetBody = verifiedEditBody(for: target, eventID: replyID, in: room)
+                ?? (target.content["body"]?.stringValue ?? "")
             let (strippedTarget, _) = stripMatrixReplyFallback(targetBody)
             replyBody = strippedTarget
             if let targetSender = target.sender {
@@ -1654,6 +2169,23 @@ final class OmniaManager: ObservableObject {
         }
         if let mxc = thumbMXC, !mxc.hasPrefix("mxc://") {
             thumbMXC = nil
+        }
+
+        // Full-size media (for the lightbox, playback and "open")
+        var mediaMXC: String? = nil
+        var mediaFileName: String? = nil
+        var mediaMimeType: String? = nil
+        var mediaSize: Int64? = nil
+        switch msgtype {
+        case "m.image", "m.video", "m.audio", "m.file", "m.sticker":
+            if let url = event.content["url"]?.stringValue, url.hasPrefix("mxc://") {
+                mediaMXC = url
+            }
+            mediaFileName = nonBlank(event.content["filename"]?.stringValue) ?? nonBlank(cleanBody)
+            mediaMimeType = event.content["info"]?["mimetype"]?.stringValue
+            mediaSize = event.content["info"]?["size"]?.int64Value
+        default:
+            break
         }
 
         // Reactions aggregation
@@ -1679,12 +2211,36 @@ final class OmniaManager: ObservableObject {
             replyToBody: replyBody,
             replyToSender: replySender,
             mediaThumbnailMXC: thumbMXC,
-            reactions: reactions
+            reactions: reactions,
+            sendState: .sent,
+            isEdited: verifiedEdit != nil,
+            replyToEventID: replyEventID,
+            mediaMXC: mediaMXC,
+            mediaFileName: mediaFileName,
+            mediaMimeType: mediaMimeType,
+            mediaSizeBytes: mediaSize
         )
     }
 
+    /// The text of the latest edit of `event`, but only if it was sent by the event's own sender.
+    private func verifiedEditBody(for event: MatrixRawEvent, eventID: String, in room: RoomState) -> String? {
+        guard let edit = room.editsByTarget[eventID],
+              let editor = edit.sender,
+              editor == event.sender else { return nil }
+        return edit.body
+    }
+
     private func makeMessage(from echo: LocalEcho, myUserID: String) -> OmniaMessage {
-        OmniaMessage(
+        let sendState: OmniaSendState
+        if echo.assignedEventID != nil {
+            sendState = .sent
+        } else {
+            switch echo.state {
+            case .sending: sendState = .sending
+            case .failed(let reason): sendState = .failed(reason)
+            }
+        }
+        return OmniaMessage(
             id: echo.assignedEventID ?? "local_\(echo.txnID)",
             roomID: echo.roomID,
             senderID: myUserID,
@@ -1696,10 +2252,13 @@ final class OmniaManager: ObservableObject {
             isEncrypted: false,
             isRedacted: false,
             isLocalEcho: true,
-            replyToBody: nil,
-            replyToSender: nil,
+            replyToBody: echo.replyToBody,
+            replyToSender: echo.replyToSender,
             mediaThumbnailMXC: nil,
-            reactions: []
+            reactions: [],
+            sendState: sendState,
+            replyToEventID: echo.replyToEventID,
+            mediaFileName: echo.fileURL != nil ? echo.body : nil
         )
     }
 
@@ -1752,29 +2311,62 @@ final class OmniaManager: ObservableObject {
 
     private func rebuildActiveMessages() {
         guard let chat = selectedChat else {
-            activeMessages = []
+            if !activeMessages.isEmpty { activeMessages = [] }
+            if hasMoreLocalMessages { hasMoreLocalMessages = false }
+            if canLoadEarlierMessages { canLoadEarlierMessages = false }
             return
         }
         let myID = credentials?.userID ?? ""
-        var combined: [OmniaMessage] = []
 
+        // Pick the newest `activeMessageWindow` events across the chat's rooms first, then build only those.
+        var refs: [(ts: Int64, roomID: String, eventID: String)] = []
         for roomID in chat.memberRoomIDs {
             guard let room = rooms[roomID] else { continue }
             for eventID in room.timelineOrder {
-                guard let event = room.eventsByID[eventID] else { continue }
-                combined.append(makeMessage(from: event, in: room, myUserID: myID))
+                refs.append((room.eventsByID[eventID]?.originServerTs ?? 0, roomID, eventID))
             }
+        }
+        refs.sort { lhs, rhs in
+            lhs.ts != rhs.ts ? lhs.ts < rhs.ts : lhs.eventID < rhs.eventID
+        }
+        let moreLocal = refs.count > activeMessageWindow
+        var combined: [OmniaMessage] = []
+        var seenIDs = Set<String>()
+        for ref in refs.suffix(activeMessageWindow) {
+            guard let room = rooms[ref.roomID], let event = room.eventsByID[ref.eventID] else { continue }
+            let message = makeMessage(from: event, in: room, myUserID: myID)
+            if seenIDs.insert(message.id).inserted {
+                combined.append(message)
+            }
+        }
+        for roomID in chat.memberRoomIDs {
+            guard let room = rooms[roomID] else { continue }
             for echo in room.localEchoes {
-                combined.append(makeMessage(from: echo, myUserID: myID))
+                let message = makeMessage(from: echo, myUserID: myID)
+                // An accepted echo can share its ID with the real event that has just arrived.
+                if seenIDs.insert(message.id).inserted {
+                    combined.append(message)
+                }
             }
         }
 
-        combined.sort { $0.timestamp < $1.timestamp }
-        // Keep last 20 messages for crisp notch timeline performance
-        if combined.count > 20 {
-            combined = Array(combined.suffix(20))
+        // Actual timestamps decide the order, so a stale local echo can't stay stuck ahead of newer messages.
+        combined.sort { lhs, rhs in
+            lhs.timestamp != rhs.timestamp ? lhs.timestamp < rhs.timestamp : lhs.id < rhs.id
         }
-        activeMessages = combined
+
+        if combined != activeMessages {
+            activeMessages = combined
+        }
+
+        // A room with no token yet (restored from the cache) can still page back via its newest `/messages` page.
+        let serverHasMore = chat.memberRoomIDs.contains { roomID in
+            guard let room = rooms[roomID] else { return false }
+            return !room.hasReachedStart && (room.prevBatch != nil || !room.timelineOrder.isEmpty)
+        }
+        if hasMoreLocalMessages != moreLocal { hasMoreLocalMessages = moreLocal }
+        let canLoad = moreLocal || serverHasMore
+        if canLoadEarlierMessages != canLoad { canLoadEarlierMessages = canLoad }
 
         // Prefetch any media thumbnails in the active timeline
         for msg in combined {
@@ -1787,41 +2379,53 @@ final class OmniaManager: ObservableObject {
     // MARK: Chat Selection & History Backfill
 
     func selectChat(_ chatID: String?) {
-        selectedChatID = chatID
-        sendError = nil
+        if selectedChatID != chatID {
+            // The composer of the previous chat goes away with its view: never leave `isComposing` stuck.
+            if isComposing { endComposing() }
+            activeMessageWindow = Self.defaultMessageWindow
+            selectedChatID = chatID
+        }
+        if sendError != nil { sendError = nil }
         rebuildActiveMessages()
 
         guard let chat = selectedChat, let creds = credentials else { return }
 
-        // Backfill recent messages if a member room has fewer than 10 cached messages
+        // Rooms with a gap from a limited sync get it filled; rooms with little cached history get their latest messages.
+        let gapRoomIDs = chat.memberRoomIDs.filter { rooms[$0]?.needsBackfill == true }
         let roomsNeedingHistory = chat.memberRoomIDs.filter { roomID in
-            guard let room = rooms[roomID] else { return false }
+            guard let room = rooms[roomID], !room.needsBackfill,
+                  !loadingMessageRoomIDs.contains(roomID) else { return false }
             return !room.hasFetchedHistory && room.timelineOrder.count < 10
+        }
+
+        for roomID in gapRoomIDs {
+            Task { [weak self] in
+                await self?.fillGap(roomID: roomID, credentials: creds)
+            }
         }
         guard !roomsNeedingHistory.isEmpty else { return }
 
-        isLoadingMessages = true
+        loadingMessageRoomIDs.formUnion(roomsNeedingHistory)
         Task { [weak self] in
             guard let self else { return }
-            defer { self.isLoadingMessages = false }
             var didBackfill = false
             for roomID in roomsNeedingHistory {
-                guard let events = try? await OmniaMatrixService.fetchRecentMessages(
+                defer { self.loadingMessageRoomIDs.remove(roomID) }
+                guard let page = try? await OmniaMatrixService.fetchMessagesPage(
                     credentials: creds,
                     roomID: roomID,
-                    limit: 20
+                    from: nil,
+                    limit: 30
                 ) else { continue }
                 guard self.isCurrentSession(creds) else { return }
                 guard var room = self.rooms[roomID] else { continue }
                 room.hasFetchedHistory = true
-                var timelineDirty = false
-                // `/messages?dir=b` is newest-first; apply oldest-first so edits/reactions resolve cleanly
-                for event in events.reversed() {
-                    self.applyTimelineEvent(event, to: &room, myUserID: creds.userID, timelineDirty: &timelineDirty)
+                // Continue pagination from here when a sync never gave us a token.
+                if room.prevBatch == nil {
+                    room.prevBatch = page.end
+                    room.hasReachedStart = page.end == nil
                 }
-                if timelineDirty {
-                    self.sortAndTrimTimeline(&room)
-                }
+                self.applyHistoryPage(page, to: &room, myUserID: creds.userID)
                 self.rooms[roomID] = room
                 didBackfill = true
             }
@@ -1830,6 +2434,122 @@ final class OmniaManager: ObservableObject {
                 self.rebuildChatsAndSelection()
                 self.scheduleSaveSyncCache()
             }
+        }
+    }
+
+    /// Applies a `/messages` page (newest first) oldest-first so edits and reactions resolve cleanly.
+    /// Only message-level events are applied: history never rewrites room state.
+    private func applyHistoryPage(_ page: MatrixMessagesPage, to room: inout RoomState, myUserID: String) {
+        var timelineDirty = false
+        for event in page.events.reversed() {
+            applyTimelineEvent(event, to: &room, myUserID: myUserID, timelineDirty: &timelineDirty)
+        }
+        if timelineDirty {
+            sortAndTrimTimeline(&room)
+        }
+    }
+
+    /// Fetches the events a limited `/sync` skipped, walking back from the chunk's `prev_batch`
+    /// until we reach an event we already have (or give up after a few pages).
+    private func fillGap(roomID: String, credentials creds: OmniaCredentials) async {
+        guard gapBackfillRoomIDs.insert(roomID).inserted else { return }
+        loadingMessageRoomIDs.insert(roomID)
+        defer {
+            gapBackfillRoomIDs.remove(roomID)
+            loadingMessageRoomIDs.remove(roomID)
+        }
+
+        var didApply = false
+        var didFail = false
+        var pagesFetched = 0
+        while pagesFetched < 4 {
+            guard isCurrentSession(creds), let current = rooms[roomID], let token = current.prevBatch else { break }
+            guard let page = try? await OmniaMatrixService.fetchMessagesPage(
+                credentials: creds,
+                roomID: roomID,
+                from: token,
+                limit: 50
+            ) else {
+                // Network failure: `needsBackfill` stays set, so selecting the chat retries.
+                didFail = true
+                break
+            }
+            guard isCurrentSession(creds), var room = rooms[roomID] else { return }
+
+            let reachedKnownEvent = page.events.contains { event in
+                guard let id = event.eventID else { return false }
+                return room.eventsByID[id] != nil
+            }
+            applyHistoryPage(page, to: &room, myUserID: creds.userID)
+            room.prevBatch = page.end
+            if page.end == nil { room.hasReachedStart = true }
+            if reachedKnownEvent || page.end == nil || page.events.isEmpty {
+                room.needsBackfill = false
+            }
+            rooms[roomID] = room
+            didApply = true
+            pagesFetched += 1
+            if !room.needsBackfill { break }
+        }
+
+        guard isCurrentSession(creds) else { return }
+        if !didFail, var room = rooms[roomID], room.needsBackfill {
+            // Bigger than we're willing to fetch: stop retrying so we don't loop forever.
+            room.needsBackfill = false
+            rooms[roomID] = room
+        }
+        if didApply {
+            rebuildChatsAndSelection()
+            scheduleSaveSyncCache()
+        }
+    }
+
+    // MARK: History pagination
+
+    /// Shows older messages of the selected chat: first from what is already cached, then from the server.
+    func loadEarlierMessages() async {
+        guard let chat = selectedChat, let creds = credentials, !isLoadingEarlierMessages else { return }
+
+        if hasMoreLocalMessages {
+            activeMessageWindow += Self.messageWindowStep
+            rebuildActiveMessages()
+            return
+        }
+
+        isLoadingEarlierMessages = true
+        defer { isLoadingEarlierMessages = false }
+
+        var fetchedAny = false
+        for roomID in chat.memberRoomIDs {
+            guard let room = rooms[roomID], !room.hasReachedStart,
+                  room.prevBatch != nil || !room.timelineOrder.isEmpty else { continue }
+            // Without a token (restored from the cache) the first page is the newest one, which also yields a token.
+            let token = room.prevBatch
+            guard let page = try? await OmniaMatrixService.fetchMessagesPage(
+                credentials: creds,
+                roomID: roomID,
+                from: token,
+                limit: token == nil ? 60 : Self.messageWindowStep
+            ) else {
+                showSendError("Couldn't load earlier messages")
+                continue
+            }
+            guard isCurrentSession(creds), var updated = rooms[roomID] else { return }
+            updated.prevBatch = page.end
+            if page.end == nil { updated.hasReachedStart = true }
+            applyHistoryPage(page, to: &updated, myUserID: creds.userID)
+            rooms[roomID] = updated
+            fetchedAny = true
+        }
+
+        guard isCurrentSession(creds) else { return }
+        if fetchedAny {
+            activeMessageWindow += Self.messageWindowStep
+            rebuildActiveMessages()
+            scheduleSaveSyncCache()
+        } else {
+            // Nothing more on the server for any room.
+            rebuildActiveMessages()
         }
     }
 
@@ -1854,7 +2574,7 @@ final class OmniaManager: ObservableObject {
             let message = makeMessage(from: event, in: room, myUserID: myID)
             guard !message.isFromMe, !message.isRedacted else { continue }
 
-            let code = message.isEncrypted ? nil : OmniaVerificationCodes.code(in: message.body)
+            let code = message.isEncrypted ? nil : cachedVerificationCode(for: message)
             let is2FA = code != nil && Defaults[.omniaShow2FABanner]
             let allowSneakPeek = Defaults[.omniaSneakPeekEnabled] && Defaults[.omniaClosedNotchMode] != .off
 
@@ -1940,144 +2660,505 @@ final class OmniaManager: ObservableObject {
         }
     }
 
+    // MARK: Sending: replies, edits, files and local echoes
+
+    private static let localReactionPrefix = "local_react_"
+    private static let localEchoPrefix = "local_"
+
+    /// The room a send for `chat` goes to: the replied-to message's room, otherwise the chat's send room.
+    private func sendTargetRoomID(for chat: OmniaChat) -> String {
+        replyTargets[chat.id]?.roomID ?? chat.effectiveSendRoomID
+    }
+
+    /// Whether the room is end-to-end encrypted. omnia can't do Olm/Megolm here, so such rooms are read-only.
+    func isRoomEncrypted(_ roomID: String) -> Bool {
+        rooms[roomID]?.isEncrypted ?? false
+    }
+
     func sendReply(to chat: OmniaChat, text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let creds = credentials else { return }
-        guard !chat.isEncryptedRoom else {
+
+        if let editing = editTargets[chat.id] {
+            guard !isRoomEncrypted(editing.roomID), !chat.isEncryptedRoom else {
+                showSendError("Encrypted rooms can only be edited in omnia")
+                return
+            }
+            await performEdit(of: editing, newText: trimmed, chat: chat, credentials: creds)
+            return
+        }
+
+        let targetRoomID = sendTargetRoomID(for: chat)
+        let isEncrypted = rooms[targetRoomID]?.isEncrypted ?? chat.isEncryptedRoom
+        guard !isEncrypted else {
+            // Never send cleartext into an encrypted room.
             showSendError("Encrypted rooms can only be replied to in omnia")
             return
         }
 
-        let targetRoomID = chat.effectiveSendRoomID
-        let txnID = UUID().uuidString
-        let echo = LocalEcho(
-            txnID: txnID,
+        var echo = LocalEcho(
+            txnID: UUID().uuidString,
             roomID: targetRoomID,
             body: trimmed,
             msgtype: "m.text",
             timestamp: Date(),
             assignedEventID: nil
         )
+        if let reply = replyTargets[chat.id], !reply.isLocalEcho {
+            echo.replyToEventID = reply.id
+            echo.replyToBody = reply.previewText
+            echo.replyToSender = reply.senderName
+        }
 
         // Optimistic update
         drafts.removeValue(forKey: chat.id)
+        replyTargets.removeValue(forKey: chat.id)
         sendError = nil
-        beginSending(in: targetRoomID)
-        defer { endSending(in: targetRoomID) }
-        if var room = rooms[targetRoomID] {
-            room.localEchoes.append(echo)
-            rooms[targetRoomID] = room
-        }
-        rebuildChatsAndSelection()
-
-        do {
-            let eventID = try await OmniaMatrixService.sendTextMessage(
-                credentials: creds,
-                roomID: targetRoomID,
-                body: trimmed,
-                txnID: txnID
-            )
-            guard isCurrentSession(creds) else { return }
-            if var room = rooms[targetRoomID],
-               let idx = room.localEchoes.firstIndex(where: { $0.txnID == txnID }) {
-                if room.eventsByID[eventID] != nil {
-                    room.localEchoes.remove(at: idx)
-                } else {
-                    room.localEchoes[idx].assignedEventID = eventID
-                }
-                rooms[targetRoomID] = room
-            }
-            if Defaults[.omniaMarkReadOnReply] {
-                await markAsRead(chat)
-            }
-            rebuildChatsAndSelection()
-        } catch {
-            guard isCurrentSession(creds) else { return }
-            // Rollback local echo & restore draft
-            if var room = rooms[targetRoomID] {
-                room.localEchoes.removeAll { $0.txnID == txnID }
-                rooms[targetRoomID] = room
-            }
-            if drafts[chat.id]?.isEmpty ?? true {
-                drafts[chat.id] = trimmed
-            }
-            showSendError(error.localizedDescription)
-            rebuildChatsAndSelection()
-        }
+        appendEcho(echo)
+        await deliverEcho(txnID: echo.txnID, roomID: targetRoomID, chat: chat, credentials: creds)
     }
 
     func sendFile(to chat: OmniaChat, fileURL: URL) async {
+        await sendFile(to: chat, fileURL: fileURL, isTemporary: false)
+    }
+
+    private func sendFile(to chat: OmniaChat, fileURL: URL, isTemporary: Bool) async {
         guard let creds = credentials else { return }
-        guard !chat.isEncryptedRoom else {
+        let targetRoomID = chat.effectiveSendRoomID
+        let isEncrypted = rooms[targetRoomID]?.isEncrypted ?? chat.isEncryptedRoom
+        guard !isEncrypted else {
             showSendError("Encrypted rooms can only receive files in omnia")
+            if isTemporary { try? FileManager.default.removeItem(at: fileURL) }
             return
         }
 
-        let targetRoomID = chat.effectiveSendRoomID
-        let txnID = UUID().uuidString
-        let detectedMsgtype = OmniaMatrixService.msgtype(forMIME: OmniaMatrixService.mimeType(for: fileURL))
-        let echo = LocalEcho(
-            txnID: txnID,
+        var echo = LocalEcho(
+            txnID: UUID().uuidString,
             roomID: targetRoomID,
             body: fileURL.lastPathComponent,
-            msgtype: detectedMsgtype,
+            msgtype: OmniaMatrixService.msgtype(forMIME: OmniaMatrixService.mimeType(for: fileURL)),
             timestamp: Date(),
             assignedEventID: nil
         )
+        echo.fileURL = fileURL
+        echo.isTemporaryFile = isTemporary
 
         sendError = nil
-        beginSending(in: targetRoomID)
-        defer { endSending(in: targetRoomID) }
-        if var room = rooms[targetRoomID] {
-            room.localEchoes.append(echo)
-            rooms[targetRoomID] = room
+        appendEcho(echo)
+        await deliverEcho(txnID: echo.txnID, roomID: targetRoomID, chat: chat, credentials: creds)
+    }
+
+    /// Sends files or an image from the pasteboard (⌘V). Returns `false` when the pasteboard holds plain
+    /// text (or nothing sendable) so the text field can paste normally.
+    func handlePasteboardAttachment(for chat: OmniaChat) -> Bool {
+        guard credentials != nil, !chat.isEncryptedRoom else { return false }
+        let pasteboard = NSPasteboard.general
+
+        // Files copied in Finder
+        if let urls = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty {
+            for url in urls.prefix(5) {
+                Task { [weak self] in
+                    await self?.sendFile(to: chat, fileURL: url)
+                }
+            }
+            return true
         }
+
+        // Text wins over an image, so copying from a web page or document still pastes as text.
+        if let text = pasteboard.string(forType: .string), !text.isEmpty {
+            return false
+        }
+
+        guard let image = (pasteboard.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage])?.first,
+              let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff),
+              let png = bitmap.representation(using: .png, properties: [:]) else {
+            return false
+        }
+        let url = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("omnia-paste-\(UUID().uuidString).png", isDirectory: false)
+        guard (try? png.write(to: url, options: .atomic)) != nil else { return false }
+        Task { [weak self] in
+            await self?.sendFile(to: chat, fileURL: url, isTemporary: true)
+        }
+        return true
+    }
+
+    // MARK: Local echoes
+
+    private func appendEcho(_ echo: LocalEcho) {
+        guard var room = rooms[echo.roomID] else { return }
+        room.localEchoes.append(echo)
+        rooms[echo.roomID] = room
         rebuildChatsAndSelection()
+    }
+
+    private func updateEcho(txnID: String, roomID: String, _ mutate: (inout LocalEcho) -> Void) {
+        guard var room = rooms[roomID],
+              let index = room.localEchoes.firstIndex(where: { $0.txnID == txnID }) else { return }
+        mutate(&room.localEchoes[index])
+        rooms[roomID] = room
+    }
+
+    private func removeEcho(txnID: String, roomID: String) {
+        guard var room = rooms[roomID],
+              let index = room.localEchoes.firstIndex(where: { $0.txnID == txnID }) else { return }
+        let echo = room.localEchoes.remove(at: index)
+        if echo.isTemporaryFile, let url = echo.fileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        rooms[roomID] = room
+    }
+
+    /// The server accepted the event: keep the echo only until the real event arrives through /sync.
+    private func completeEcho(txnID: String, roomID: String, eventID: String) {
+        guard var room = rooms[roomID],
+              let index = room.localEchoes.firstIndex(where: { $0.txnID == txnID }) else { return }
+        let echo = room.localEchoes[index]
+        if echo.isTemporaryFile, let url = echo.fileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        if room.eventsByID[eventID] != nil {
+            room.localEchoes.remove(at: index)
+        } else {
+            room.localEchoes[index].assignedEventID = eventID
+            room.localEchoes[index].assignedAt = Date()
+            room.localEchoes[index].fileURL = nil
+            room.localEchoes[index].isTemporaryFile = false
+        }
+        rooms[roomID] = room
+    }
+
+    private func deliverEcho(
+        txnID: String,
+        roomID: String,
+        chat: OmniaChat,
+        credentials creds: OmniaCredentials
+    ) async {
+        guard let echo = rooms[roomID]?.localEchoes.first(where: { $0.txnID == txnID }),
+              deliveringTxnIDs.insert(txnID).inserted else { return }
+        // Never send cleartext into an encrypted room, even when retrying an old echo.
+        guard rooms[roomID]?.isEncrypted != true else {
+            removeEcho(txnID: txnID, roomID: roomID)
+            deliveringTxnIDs.remove(txnID)
+            showSendError("Encrypted rooms can only be replied to in omnia")
+            rebuildChatsAndSelection()
+            return
+        }
+
+        if case .failed = echo.state {
+            updateEcho(txnID: txnID, roomID: roomID) { $0.state = .sending }
+            rebuildActiveMessages()
+        }
+        beginSending(in: roomID)
+        defer {
+            endSending(in: roomID)
+            deliveringTxnIDs.remove(txnID)
+        }
 
         do {
-            let eventID = try await OmniaMatrixService.uploadAndSendFile(
-                credentials: creds,
-                roomID: targetRoomID,
-                fileURL: fileURL,
-                txnID: txnID
-            )
-            guard isCurrentSession(creds) else { return }
-            if var room = rooms[targetRoomID],
-               let idx = room.localEchoes.firstIndex(where: { $0.txnID == txnID }) {
-                if room.eventsByID[eventID] != nil {
-                    room.localEchoes.remove(at: idx)
-                } else {
-                    room.localEchoes[idx].assignedEventID = eventID
-                }
-                rooms[targetRoomID] = room
+            let eventID: String
+            if let fileURL = echo.fileURL {
+                eventID = try await uploadEcho(txnID: txnID, roomID: roomID, fileURL: fileURL, credentials: creds)
+            } else {
+                eventID = try await OmniaMatrixService.sendTextMessage(
+                    credentials: creds,
+                    roomID: roomID,
+                    body: echo.body,
+                    txnID: txnID,
+                    replyToEventID: echo.replyToEventID
+                )
             }
+            guard isCurrentSession(creds) else { return }
+            let wasTextMessage = echo.fileURL == nil
+            completeEcho(txnID: txnID, roomID: roomID, eventID: eventID)
+            if wasTextMessage, Defaults[.omniaMarkReadOnReply] {
+                await markAsRead(chat)
+            }
+            rebuildChatsAndSelection()
+        } catch is CancellationError {
+            guard isCurrentSession(creds) else { return }
+            removeEcho(txnID: txnID, roomID: roomID)
             rebuildChatsAndSelection()
         } catch {
             guard isCurrentSession(creds) else { return }
-            if var room = rooms[targetRoomID] {
-                room.localEchoes.removeAll { $0.txnID == txnID }
-                rooms[targetRoomID] = room
-            }
-            showSendError(error.localizedDescription)
+            let message = error.localizedDescription
+            updateEcho(txnID: txnID, roomID: roomID) { $0.state = .failed(message) }
+            showSendError(message)
             rebuildChatsAndSelection()
         }
     }
+
+    private func uploadEcho(
+        txnID: String,
+        roomID: String,
+        fileURL: URL,
+        credentials creds: OmniaCredentials
+    ) async throws -> String {
+        let task = Task<String, Error> {
+            try await OmniaMatrixService.uploadAndSendFile(
+                credentials: creds,
+                roomID: roomID,
+                fileURL: fileURL,
+                txnID: txnID,
+                progress: { [weak self] fraction in
+                    Task { @MainActor [weak self] in
+                        self?.setUploadProgress(fraction, txnID: txnID)
+                    }
+                }
+            )
+        }
+        uploadTasks[txnID] = task
+        defer {
+            uploadTasks.removeValue(forKey: txnID)
+            uploadProgress.removeValue(forKey: txnID)
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func setUploadProgress(_ fraction: Double, txnID: String) {
+        guard deliveringTxnIDs.contains(txnID) else { return }
+        let previous = uploadProgress[txnID] ?? -1
+        if fraction >= 1 || fraction - previous >= 0.02 {
+            uploadProgress[txnID] = fraction
+        }
+    }
+
+    /// Cancels an in-flight upload (its echo is removed).
+    func cancelUpload(_ message: OmniaMessage) {
+        guard let txnID = echoTxnID(of: message) else { return }
+        uploadTasks[txnID]?.cancel()
+    }
+
+    private func echoTxnID(of message: OmniaMessage) -> String? {
+        guard message.isLocalEcho, message.id.hasPrefix(Self.localEchoPrefix) else { return nil }
+        return String(message.id.dropFirst(Self.localEchoPrefix.count))
+    }
+
+    /// Re-sends a failed local echo (same transaction ID, so the server never duplicates it).
+    func retrySend(_ message: OmniaMessage, in chat: OmniaChat) async {
+        guard let creds = credentials, let txnID = echoTxnID(of: message), message.sendState.isFailed else { return }
+        await deliverEcho(txnID: txnID, roomID: message.roomID, chat: chat, credentials: creds)
+    }
+
+    /// Removes a failed local echo without sending it.
+    func discardFailedMessage(_ message: OmniaMessage) {
+        guard let txnID = echoTxnID(of: message), message.sendState.isFailed else { return }
+        removeEcho(txnID: txnID, roomID: message.roomID)
+        rebuildChatsAndSelection()
+    }
+
+    private var hasAnyLocalEcho: Bool {
+        rooms.values.contains { !$0.localEchoes.isEmpty }
+    }
+
+    private func scheduleEchoMaintenanceIfNeeded() {
+        guard echoMaintenanceTask == nil, hasAnyLocalEcho else { return }
+        echoMaintenanceTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, !Task.isCancelled else { return }
+                if self.pruneLocalEchoes() {
+                    self.rebuildChatsAndSelection()
+                }
+                if !self.hasAnyLocalEcho {
+                    self.echoMaintenanceTask = nil
+                    return
+                }
+            }
+        }
+    }
+
+    /// Expires stale echoes: accepted ones whose real event never showed up, sends that silently stalled,
+    /// and failed ones nobody retried. Returns whether anything changed.
+    private func pruneLocalEchoes() -> Bool {
+        let now = Date()
+        var changed = false
+        for (roomID, room) in rooms where !room.localEchoes.isEmpty {
+            var updatedRoom = room
+            var kept: [LocalEcho] = []
+            for var echo in room.localEchoes {
+                let age = now.timeIntervalSince(echo.timestamp)
+                var drop = false
+                if let assignedAt = echo.assignedAt {
+                    drop = now.timeIntervalSince(assignedAt) > 45
+                } else if case .failed = echo.state {
+                    drop = age > 6 * 3600
+                } else if !deliveringTxnIDs.contains(echo.txnID), age > 30 {
+                    echo.state = .failed("Sending timed out")
+                    changed = true
+                }
+                if drop {
+                    if echo.isTemporaryFile, let url = echo.fileURL {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    changed = true
+                } else {
+                    kept.append(echo)
+                }
+            }
+            updatedRoom.localEchoes = kept
+            rooms[roomID] = updatedRoom
+        }
+        return changed
+    }
+
+    // MARK: Reply, edit, delete and copy
+
+    func beginReply(to message: OmniaMessage, in chat: OmniaChat) {
+        guard !message.isLocalEcho, !message.isRedacted,
+              !isRoomEncrypted(message.roomID), !chat.isEncryptedRoom else { return }
+        if editTargets.removeValue(forKey: chat.id) != nil {
+            restoreDraftAfterEdit(for: chat.id)
+        }
+        replyTargets[chat.id] = message
+        requestComposerFocus(chatID: chat.id)
+    }
+
+    func beginEdit(_ message: OmniaMessage, in chat: OmniaChat) {
+        guard message.isFromMe, !message.isLocalEcho, !message.isRedacted, !message.isEncrypted,
+              message.msgtype == "m.text",
+              !isRoomEncrypted(message.roomID), !chat.isEncryptedRoom else { return }
+        if editTargets[chat.id] == nil {
+            editReturnDrafts[chat.id] = drafts[chat.id] ?? ""
+        }
+        replyTargets.removeValue(forKey: chat.id)
+        editTargets[chat.id] = message
+        setDraft(message.body, for: chat.id)
+        requestComposerFocus(chatID: chat.id)
+    }
+
+    /// Cancels a pending reply or edit (Esc in the composer).
+    func cancelComposerContext(in chat: OmniaChat) {
+        replyTargets.removeValue(forKey: chat.id)
+        if editTargets.removeValue(forKey: chat.id) != nil {
+            restoreDraftAfterEdit(for: chat.id)
+        }
+    }
+
+    func hasComposerContext(for chat: OmniaChat) -> Bool {
+        replyTargets[chat.id] != nil || editTargets[chat.id] != nil
+    }
+
+    private func restoreDraftAfterEdit(for chatID: String) {
+        setDraft(editReturnDrafts.removeValue(forKey: chatID) ?? "", for: chatID)
+    }
+
+    private func performEdit(
+        of message: OmniaMessage,
+        newText: String,
+        chat: OmniaChat,
+        credentials creds: OmniaCredentials
+    ) async {
+        editTargets.removeValue(forKey: chat.id)
+        restoreDraftAfterEdit(for: chat.id)
+        guard newText != message.body else { return }
+
+        let roomID = message.roomID
+        let previous = rooms[roomID]?.editsByTarget[message.id]
+        let optimistic = OmniaEditRecord(
+            body: newText,
+            ts: Int64(Date().timeIntervalSince1970 * 1000),
+            sender: creds.userID
+        )
+        if var room = rooms[roomID] {
+            room.editsByTarget[message.id] = optimistic
+            rooms[roomID] = room
+            rebuildChatsAndSelection()
+        }
+
+        do {
+            _ = try await OmniaMatrixService.sendEdit(
+                credentials: creds,
+                roomID: roomID,
+                targetEventID: message.id,
+                newBody: newText,
+                txnID: UUID().uuidString
+            )
+            guard isCurrentSession(creds) else { return }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            if var room = rooms[roomID], room.editsByTarget[message.id]?.body == newText {
+                room.editsByTarget[message.id] = previous
+                rooms[roomID] = room
+                rebuildChatsAndSelection()
+            }
+            showSendError("Couldn't edit message: \(error.localizedDescription)")
+        }
+    }
+
+    /// Redacts one of the user's own messages.
+    func deleteMessage(_ message: OmniaMessage) async {
+        guard let creds = credentials, message.isFromMe, !message.isLocalEcho, !message.isRedacted,
+              !isRoomEncrypted(message.roomID) else { return }
+        let roomID = message.roomID
+
+        if var room = rooms[roomID] {
+            room.redactedEventIDs.insert(message.id)
+            rooms[roomID] = room
+            rebuildChatsAndSelection()
+        }
+        do {
+            try await OmniaMatrixService.redactEvent(
+                credentials: creds,
+                roomID: roomID,
+                eventID: message.id,
+                txnID: UUID().uuidString
+            )
+            guard isCurrentSession(creds) else { return }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            if var room = rooms[roomID] {
+                room.redactedEventIDs.remove(message.id)
+                rooms[roomID] = room
+                rebuildChatsAndSelection()
+            }
+            showSendError("Couldn't delete message: \(error.localizedDescription)")
+        }
+    }
+
+    func copyMessageText(_ message: OmniaMessage) {
+        guard !message.isRedacted, !message.isEncrypted else { return }
+        let text = message.body.isEmpty ? message.previewText : message.body
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    // MARK: Reactions
 
     func toggleReaction(on message: OmniaMessage, emoji: String) async {
         guard let creds = credentials, !message.isLocalEcho else { return }
         let roomID = message.roomID
 
+        // Reactions are cleartext events: never send them into end-to-end encrypted rooms.
+        guard !isRoomEncrypted(roomID) else {
+            showSendError("Reactions in encrypted rooms are only available in omnia")
+            return
+        }
+
         if let existing = message.reactions.first(where: { $0.emoji == emoji && $0.includesMe }),
            let myEventID = existing.myEventID {
-            // Snapshot for rollback if redaction fails
-            let previousRecord = rooms[roomID]?.reactionsByTarget[message.id]?[myEventID]
-            // Optimistically remove
-            if var room = rooms[roomID] {
-                room.reactionsByTarget[message.id]?.removeValue(forKey: myEventID)
-                room.reactionTargetByEventID.removeValue(forKey: myEventID)
-                rooms[roomID] = room
-                rebuildActiveMessages()
+            if myEventID.hasPrefix(Self.localReactionPrefix) {
+                // Still being sent: there is no server event to redact yet. Remove it locally and
+                // redact the real event as soon as the send returns its ID.
+                cancelledLocalReactionIDs.insert(myEventID)
+                _ = removeReactionRecord(eventID: myEventID, targetID: message.id, roomID: roomID)
+                return
             }
+
+            // Snapshot for rollback if redaction fails; optimistically remove
+            let previousRecord = removeReactionRecord(eventID: myEventID, targetID: message.id, roomID: roomID)
             do {
                 try await OmniaMatrixService.redactEvent(
                     credentials: creds,
@@ -2098,7 +3179,7 @@ final class OmniaManager: ObservableObject {
                 showSendError(error.localizedDescription)
             }
         } else {
-            let tempID = "local_react_\(UUID().uuidString)"
+            let tempID = Self.localReactionPrefix + UUID().uuidString
             if var room = rooms[roomID] {
                 var map = room.reactionsByTarget[message.id] ?? [:]
                 map[tempID] = OmniaReactionRecord(sender: creds.userID, emoji: emoji)
@@ -2116,6 +3197,28 @@ final class OmniaManager: ObservableObject {
                     txnID: UUID().uuidString
                 )
                 guard isCurrentSession(creds) else { return }
+                if cancelledLocalReactionIDs.remove(tempID) != nil {
+                    // The user took the reaction back while it was in flight: redact the real event now.
+                    // (The optimistic record is already gone; the server event may also have synced in.)
+                    if var room = rooms[roomID] {
+                        room.reactionsByTarget[message.id]?.removeValue(forKey: realID)
+                        room.reactionTargetByEventID.removeValue(forKey: realID)
+                        rooms[roomID] = room
+                        rebuildActiveMessages()
+                    }
+                    do {
+                        try await OmniaMatrixService.redactEvent(
+                            credentials: creds,
+                            roomID: roomID,
+                            eventID: realID,
+                            txnID: UUID().uuidString
+                        )
+                    } catch {
+                        guard isCurrentSession(creds) else { return }
+                        showSendError(error.localizedDescription)
+                    }
+                    return
+                }
                 if var room = rooms[roomID] {
                     room.reactionsByTarget[message.id]?.removeValue(forKey: tempID)
                     room.reactionTargetByEventID.removeValue(forKey: tempID)
@@ -2128,14 +3231,317 @@ final class OmniaManager: ObservableObject {
                 }
             } catch {
                 guard isCurrentSession(creds) else { return }
-                if var room = rooms[roomID] {
-                    room.reactionsByTarget[message.id]?.removeValue(forKey: tempID)
-                    room.reactionTargetByEventID.removeValue(forKey: tempID)
-                    rooms[roomID] = room
-                    rebuildActiveMessages()
-                }
+                cancelledLocalReactionIDs.remove(tempID)
+                _ = removeReactionRecord(eventID: tempID, targetID: message.id, roomID: roomID)
                 showSendError(error.localizedDescription)
             }
+        }
+    }
+
+    /// Removes one reaction record (and refreshes the timeline); returns it for rollback.
+    private func removeReactionRecord(eventID: String, targetID: String, roomID: String) -> OmniaReactionRecord? {
+        guard var room = rooms[roomID] else { return nil }
+        let previous = room.reactionsByTarget[targetID]?[eventID]
+        room.reactionsByTarget[targetID]?.removeValue(forKey: eventID)
+        room.reactionTargetByEventID.removeValue(forKey: eventID)
+        rooms[roomID] = room
+        rebuildActiveMessages()
+        return previous
+    }
+
+    // MARK: Chat actions (mute, pin, archive, unread)
+
+    /// Mutes or unmutes every room of `chat` via omnia's `muted_until` account data.
+    func setMuted(_ chat: OmniaChat, muted: Bool) async {
+        guard let creds = credentials else { return }
+        let roomIDs = chat.memberRoomIDs
+        let previous = accountData.mutedUntil
+        // Far in the future: muted until switched back on, and still muted for clients that only compare timestamps.
+        let mutedForeverMs: Int64 = 4_102_444_800_000
+
+        for roomID in roomIDs {
+            if muted {
+                accountData.mutedUntil[roomID] = mutedForeverMs
+            } else {
+                accountData.mutedUntil.removeValue(forKey: roomID)
+            }
+        }
+        rebuildChatsAndSelection()
+
+        do {
+            try await updateAccountData(type: "au.dominicrichards.omnia.muted_until", credentials: creds) { root in
+                var entries = root["rooms"]?.objectValue ?? [:]
+                for roomID in roomIDs {
+                    if muted {
+                        entries[roomID] = .int(mutedForeverMs)
+                    } else {
+                        entries.removeValue(forKey: roomID)
+                    }
+                }
+                root["rooms"] = .object(entries)
+                return true
+            }
+            guard isCurrentSession(creds) else { return }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            for roomID in roomIDs {
+                if let old = previous[roomID] {
+                    accountData.mutedUntil[roomID] = old
+                } else {
+                    accountData.mutedUntil.removeValue(forKey: roomID)
+                }
+            }
+            rebuildChatsAndSelection()
+            showSendError("Couldn't update mute: \(error.localizedDescription)")
+        }
+    }
+
+    /// Pins (`m.favourite` tag) or unpins `chat`.
+    func setPinned(_ chat: OmniaChat, pinned: Bool) async {
+        guard let creds = credentials else { return }
+        let targetRoomIDs = pinned
+            ? [chat.id]
+            : chat.memberRoomIDs.filter { rooms[$0]?.isPinned == true }
+        guard !targetRoomIDs.isEmpty else { return }
+        let previous = targetRoomIDs.map { (roomID: $0, wasPinned: rooms[$0]?.isPinned ?? false) }
+
+        for roomID in targetRoomIDs {
+            if var room = rooms[roomID] {
+                room.isPinned = pinned
+                rooms[roomID] = room
+            }
+        }
+        rebuildChatsAndSelection()
+
+        do {
+            for roomID in targetRoomIDs {
+                try await OmniaMatrixService.setRoomTag(
+                    credentials: creds,
+                    roomID: roomID,
+                    tag: "m.favourite",
+                    enabled: pinned
+                )
+            }
+            guard isCurrentSession(creds) else { return }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            for entry in previous {
+                if var room = rooms[entry.roomID] {
+                    room.isPinned = entry.wasPinned
+                    rooms[entry.roomID] = room
+                }
+            }
+            rebuildChatsAndSelection()
+            showSendError("Couldn't update pin: \(error.localizedDescription)")
+        }
+    }
+
+    /// Archives `chat` (omnia's `archived` account data). It returns by itself when a new message arrives.
+    func archiveChat(_ chat: OmniaChat) async {
+        guard let creds = credentials else { return }
+        if chat.isUnread {
+            await markAsRead(chat)
+        }
+        let roomIDs = chat.memberRoomIDs
+        let previous = accountData.archivedRooms
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        for roomID in roomIDs {
+            accountData.archivedRooms[roomID] = nowMs
+        }
+        rebuildChatsAndSelection()
+
+        do {
+            try await updateAccountData(type: "au.dominicrichards.omnia.archived", credentials: creds) { root in
+                var entries = root["rooms"]?.objectValue ?? [:]
+                for roomID in roomIDs {
+                    entries[roomID] = .int(nowMs)
+                }
+                root["rooms"] = .object(entries)
+                return true
+            }
+            guard isCurrentSession(creds) else { return }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            for roomID in roomIDs {
+                if let old = previous[roomID] {
+                    accountData.archivedRooms[roomID] = old
+                } else {
+                    accountData.archivedRooms.removeValue(forKey: roomID)
+                }
+            }
+            rebuildChatsAndSelection()
+            showSendError("Couldn't archive chat: \(error.localizedDescription)")
+        }
+    }
+
+    /// Flags `chat` as unread (`m.marked_unread`).
+    func markAsUnread(_ chat: OmniaChat) async {
+        guard let creds = credentials, var room = rooms[chat.id] else { return }
+        let wasMarked = room.isMarkedUnread
+        room.isMarkedUnread = true
+        rooms[chat.id] = room
+        rebuildChatsAndSelection()
+
+        do {
+            try await OmniaMatrixService.setMarkedUnread(credentials: creds, roomID: chat.id, unread: true)
+            guard isCurrentSession(creds) else { return }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            if var current = rooms[chat.id] {
+                current.isMarkedUnread = wasMarked
+                rooms[chat.id] = current
+                rebuildChatsAndSelection()
+            }
+            showSendError("Couldn't mark as unread: \(error.localizedDescription)")
+        }
+    }
+
+    /// Reads an account data event, lets `mutate` change it and writes it back. A missing event (M_NOT_FOUND)
+    /// starts empty; any other failure throws, so a transient error never overwrites existing data.
+    private func updateAccountData(
+        type: String,
+        credentials creds: OmniaCredentials,
+        mutate: (inout [String: SendableJSONValue]) -> Bool
+    ) async throws {
+        var root = try await OmniaMatrixService.fetchAccountData(credentials: creds, type: type) ?? [:]
+        guard mutate(&root) else { return }
+        try await OmniaMatrixService.putAccountData(credentials: creds, type: type, content: root)
+    }
+
+    // MARK: Network switcher (merged chats)
+
+    /// The rooms (one per network) a merged chat can send to; empty for single-room chats.
+    func sendTargets(for chat: OmniaChat) -> [OmniaSendTarget] {
+        guard chat.memberRoomIDs.count > 1 else { return [] }
+        let myID = credentials?.userID ?? ""
+        return chat.memberRoomIDs.compactMap { roomID in
+            guard let room = rooms[roomID] else { return nil }
+            let network = resolveNetwork(for: room, myUserID: myID)
+            let fallbackTitle = nonBlank(room.name) ?? "Room"
+            return OmniaSendTarget(
+                roomID: roomID,
+                network: network,
+                title: network?.displayName ?? fallbackTitle,
+                isSelected: roomID == chat.effectiveSendRoomID,
+                isEncrypted: room.isEncrypted
+            )
+        }
+    }
+
+    func setSendRoom(_ roomID: String, for chat: OmniaChat) {
+        guard chat.memberRoomIDs.contains(roomID) else { return }
+        sendRoomOverrides[chat.id] = roomID
+        rebuildChatsAndSelection()
+    }
+
+    // MARK: Invitations
+
+    private func applyInvites(_ incoming: [MatrixInviteSync], resolvedRoomIDs: Set<String>) -> Bool {
+        var updated = pendingInvites.filter { !resolvedRoomIDs.contains($0.roomID) }
+        for invite in incoming where !resolvedRoomIDs.contains(invite.roomID) {
+            let item = makeInvite(from: invite)
+            if let index = updated.firstIndex(where: { $0.roomID == item.roomID }) {
+                updated[index] = item
+            } else {
+                updated.append(item)
+            }
+        }
+        guard updated != pendingInvites else { return false }
+        pendingInvites = updated
+        return true
+    }
+
+    private func makeInvite(from sync: MatrixInviteSync) -> OmniaInvite {
+        let inviterName = sync.inviterID.map { localpart(of: $0) }
+        let title = sync.name ?? (sync.isDirect ? inviterName : nil) ?? "Room invite"
+        if let avatar = sync.avatarMXC {
+            requestAvatar(for: avatar)
+        }
+        return OmniaInvite(
+            roomID: sync.roomID,
+            name: title,
+            inviterName: inviterName,
+            avatarMXC: sync.avatarMXC,
+            isDirect: sync.isDirect
+        )
+    }
+
+    private func localpart(of userID: String) -> String {
+        var local = Substring(userID)
+        if local.hasPrefix("@") { local = local.dropFirst() }
+        if let colon = local.firstIndex(of: ":") { local = local[..<colon] }
+        return String(local)
+    }
+
+    func acceptInvite(_ invite: OmniaInvite) async {
+        guard let creds = credentials, processingInviteIDs.insert(invite.roomID).inserted else { return }
+        defer { processingInviteIDs.remove(invite.roomID) }
+        do {
+            try await OmniaMatrixService.joinRoom(credentials: creds, roomID: invite.roomID)
+            guard isCurrentSession(creds) else { return }
+            pendingInvites.removeAll { $0.roomID == invite.roomID }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            showInviteError("Couldn't join: \(error.localizedDescription)")
+        }
+    }
+
+    func declineInvite(_ invite: OmniaInvite) async {
+        guard let creds = credentials, processingInviteIDs.insert(invite.roomID).inserted else { return }
+        defer { processingInviteIDs.remove(invite.roomID) }
+        do {
+            try await OmniaMatrixService.leaveRoom(credentials: creds, roomID: invite.roomID)
+            guard isCurrentSession(creds) else { return }
+            pendingInvites.removeAll { $0.roomID == invite.roomID }
+            scheduleSaveSyncCache()
+        } catch {
+            guard isCurrentSession(creds) else { return }
+            showInviteError("Couldn't decline: \(error.localizedDescription)")
+        }
+    }
+
+    private func showInviteError(_ message: String) {
+        inviteErrorClearTask?.cancel()
+        inviteError = message
+        inviteErrorClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5.0))
+            guard let self, !Task.isCancelled else { return }
+            self.inviteError = nil
+        }
+    }
+
+    // MARK: Opening a chat from the closed notch
+
+    /// Selects `roomID`'s chat and switches the notch to the omnia tab, optionally focusing the composer.
+    /// Also posts `.omniaOpenNotchToChat` (userInfo: `roomID`, `focusComposer`) so the notch itself can be opened.
+    func openChatInNotch(roomID: String, focusComposer: Bool = true) {
+        dismissSneakPeek()
+        let chatID = chats.first { $0.id == roomID || $0.memberRoomIDs.contains(roomID) }?.id ?? roomID
+        selectChat(chatID)
+        if focusComposer {
+            requestComposerFocus(chatID: chatID)
+        }
+        BoringViewCoordinator.shared.currentView = .omnia
+        NotificationCenter.default.post(
+            name: .omniaOpenNotchToChat,
+            object: nil,
+            userInfo: ["roomID": chatID, "focusComposer": focusComposer]
+        )
+    }
+
+    func requestComposerFocus(chatID: String) {
+        composerFocusRequest = OmniaComposerFocusRequest(chatID: chatID)
+    }
+
+    func clearComposerFocusRequest(_ request: OmniaComposerFocusRequest) {
+        if composerFocusRequest == request {
+            composerFocusRequest = nil
         }
     }
 
@@ -2195,19 +3601,18 @@ final class OmniaManager: ObservableObject {
         }
 
         if !clearedReminderRoomIDs.isEmpty {
-            let type = "au.dominicrichards.omnia.reminders"
-            var root = (try? await OmniaMatrixService.fetchAccountData(credentials: creds, type: type)) ?? [:]
-            if var remindersObj = root["reminders"]?.objectValue {
+            // A failed read must never turn into a write: only a successful read (or M_NOT_FOUND) may be modified.
+            try? await updateAccountData(type: "au.dominicrichards.omnia.reminders", credentials: creds) { root in
+                guard var remindersObj = root["reminders"]?.objectValue else { return false }
                 var didRemove = false
                 for roomID in clearedReminderRoomIDs {
                     if remindersObj.removeValue(forKey: roomID) != nil {
                         didRemove = true
                     }
                 }
-                if didRemove {
-                    root["reminders"] = .object(remindersObj)
-                    try? await OmniaMatrixService.putAccountData(credentials: creds, type: type, content: root)
-                }
+                guard didRemove else { return false }
+                root["reminders"] = .object(remindersObj)
+                return true
             }
         }
     }
@@ -2235,18 +3640,19 @@ final class OmniaManager: ObservableObject {
         scheduleNextSnoozeWake()
 
         do {
-            let type = "au.dominicrichards.omnia.reminders"
-            var root = (try? await OmniaMatrixService.fetchAccountData(credentials: creds, type: type)) ?? [:]
-            var remindersObj = root["reminders"]?.objectValue ?? [:]
-            var entry = remindersObj[chat.id]?.objectValue ?? [:]
-            entry["at"] = .int(atMs)
-            entry["name"] = .string(chat.displayName)
-            entry["snoozed_at"] = .int(snoozedAtMs)
-            entry["returned"] = .bool(false)
-            remindersObj[chat.id] = .object(entry)
-            root["reminders"] = .object(remindersObj)
-
-            try await OmniaMatrixService.putAccountData(credentials: creds, type: type, content: root)
+            // Only M_NOT_FOUND starts from an empty value; any other read failure aborts before writing,
+            // so a transient network/server error can never wipe the user's other reminders.
+            try await updateAccountData(type: "au.dominicrichards.omnia.reminders", credentials: creds) { root in
+                var remindersObj = root["reminders"]?.objectValue ?? [:]
+                var entry = remindersObj[chat.id]?.objectValue ?? [:]
+                entry["at"] = .int(atMs)
+                entry["name"] = .string(chat.displayName)
+                entry["snoozed_at"] = .int(snoozedAtMs)
+                entry["returned"] = .bool(false)
+                remindersObj[chat.id] = .object(entry)
+                root["reminders"] = .object(remindersObj)
+                return true
+            }
             guard isCurrentSession(creds) else { return }
             scheduleSaveSyncCache()
         } catch {
@@ -2277,14 +3683,15 @@ final class OmniaManager: ObservableObject {
         scheduleNextSnoozeWake()
 
         do {
-            let type = "au.dominicrichards.omnia.reminders"
-            var root = (try? await OmniaMatrixService.fetchAccountData(credentials: creds, type: type)) ?? [:]
-            var remindersObj = root["reminders"]?.objectValue ?? [:]
-            for roomID in chat.memberRoomIDs {
-                remindersObj.removeValue(forKey: roomID)
+            let roomIDs = chat.memberRoomIDs
+            try await updateAccountData(type: "au.dominicrichards.omnia.reminders", credentials: creds) { root in
+                var remindersObj = root["reminders"]?.objectValue ?? [:]
+                for roomID in roomIDs {
+                    remindersObj.removeValue(forKey: roomID)
+                }
+                root["reminders"] = .object(remindersObj)
+                return true
             }
-            root["reminders"] = .object(remindersObj)
-            try await OmniaMatrixService.putAccountData(credentials: creds, type: type, content: root)
             guard isCurrentSession(creds) else { return }
             scheduleSaveSyncCache()
         } catch {
@@ -2426,7 +3833,22 @@ final class OmniaManager: ObservableObject {
         installClickOutsideMonitor()
     }
 
+    /// An omnia text field (composer, chat search) took focus. Fields can hand focus to each other
+    /// without the notch ever seeing a gap in `isComposing`.
+    func textFieldDidFocus(_ owner: String) {
+        focusedFieldOwners.insert(owner)
+        beginComposing()
+    }
+
+    func textFieldDidBlur(_ owner: String) {
+        focusedFieldOwners.remove(owner)
+        if focusedFieldOwners.isEmpty {
+            endComposing()
+        }
+    }
+
     func endComposing() {
+        focusedFieldOwners.removeAll()
         removeClickOutsideMonitor()
         if isComposing {
             isComposing = false
@@ -2497,13 +3919,39 @@ final class OmniaManager: ObservableObject {
         }
     }
 
-    // MARK: Avatar & Media Thumbnail Cache (off-main-thread disk I/O)
+    // MARK: Avatar & Media Thumbnail Cache (off-main-thread disk I/O and image decoding)
+
+    /// Called when a chat row appears: loads its avatar (every chat, not just the first screenful).
+    func loadAvatarIfNeeded(for chat: OmniaChat) {
+        requestAvatar(for: chat.avatarMXC)
+    }
+
+    func loadAvatarIfNeeded(for invite: OmniaInvite) {
+        requestAvatar(for: invite.avatarMXC)
+    }
+
+    private func isNegativelyCached(_ mxcURL: String) -> Bool {
+        guard let until = failedMXCUntil[mxcURL] else { return false }
+        if until > Date() { return true }
+        failedMXCUntil.removeValue(forKey: mxcURL)
+        return false
+    }
+
+    private func markLoadFailed(_ mxcURL: String) {
+        if failedMXCUntil.count > 500 {
+            let now = Date()
+            failedMXCUntil = failedMXCUntil.filter { $0.value > now }
+        }
+        failedMXCUntil[mxcURL] = Date().addingTimeInterval(failedMXCTTL)
+    }
 
     func requestAvatar(for mxcURL: String?) {
-        guard let mxcURL, mxcURL.hasPrefix("mxc://"),
-              avatarImages[mxcURL] == nil,
-              !inFlightAvatars.contains(mxcURL),
-              let creds = credentials else { return }
+        guard let mxcURL, mxcURL.hasPrefix("mxc://"), let creds = credentials else { return }
+        if avatarImages[mxcURL] != nil {
+            avatarLRU.touch(mxcURL)
+            return
+        }
+        guard !inFlightAvatars.contains(mxcURL), !isNegativelyCached(mxcURL) else { return }
 
         inFlightAvatars.insert(mxcURL)
 
@@ -2511,13 +3959,18 @@ final class OmniaManager: ObservableObject {
             guard let self else { return }
             defer { self.inFlightAvatars.remove(mxcURL) }
 
-            let cachedData = await Task.detached(priority: .utility) {
-                Self.loadCachedThumbnailDataFromDisk(mxcURL: mxcURL, subfolder: "omnia-avatars")
+            // Disk read and image decode both happen off the main actor.
+            let cached = await Task.detached(priority: .utility) { () -> OmniaDecodedImage? in
+                guard let data = Self.loadCachedThumbnailDataFromDisk(
+                    mxcURL: mxcURL,
+                    subfolder: Self.avatarCacheFolder
+                ) else { return nil }
+                return Self.decodeImage(data, maxPixelSize: 128).map { OmniaDecodedImage(image: $0) }
             }.value
 
             guard self.isCurrentSession(creds) else { return }
-            if let cachedData, let cachedImage = NSImage(data: cachedData) {
-                self.storeAvatarInMemory(cachedImage, for: mxcURL)
+            if let cached {
+                self.storeAvatarInMemory(cached.image, for: mxcURL)
                 return
             }
 
@@ -2527,22 +3980,36 @@ final class OmniaManager: ObservableObject {
                 width: 64,
                 height: 64,
                 method: "crop"
-            ) else { return }
+            ) else {
+                if self.isCurrentSession(creds) { self.markLoadFailed(mxcURL) }
+                return
+            }
 
-            guard self.isCurrentSession(creds), let image = NSImage(data: data) else { return }
+            let decoded = await Task.detached(priority: .utility) { () -> OmniaDecodedImage? in
+                Self.decodeImage(data, maxPixelSize: 128).map { OmniaDecodedImage(image: $0) }
+            }.value
+
+            guard self.isCurrentSession(creds) else { return }
+            guard let decoded else {
+                self.markLoadFailed(mxcURL)
+                return
+            }
 
             Task.detached(priority: .utility) {
-                Self.saveThumbnailDataToDisk(data: data, mxcURL: mxcURL, subfolder: "omnia-avatars")
+                Self.saveThumbnailDataToDisk(data: data, mxcURL: mxcURL, subfolder: Self.avatarCacheFolder)
             }
-            self.storeAvatarInMemory(image, for: mxcURL)
+            self.noteDiskWrite()
+            self.storeAvatarInMemory(decoded.image, for: mxcURL)
         }
     }
 
     func requestMediaThumbnail(for mxcURL: String?) {
-        guard let mxcURL, mxcURL.hasPrefix("mxc://"),
-              mediaImages[mxcURL] == nil,
-              !inFlightMedia.contains(mxcURL),
-              let creds = credentials else { return }
+        guard let mxcURL, mxcURL.hasPrefix("mxc://"), let creds = credentials else { return }
+        if mediaImages[mxcURL] != nil {
+            mediaLRU.touch(mxcURL)
+            return
+        }
+        guard !inFlightMedia.contains(mxcURL), !isNegativelyCached(mxcURL) else { return }
 
         inFlightMedia.insert(mxcURL)
 
@@ -2550,13 +4017,17 @@ final class OmniaManager: ObservableObject {
             guard let self else { return }
             defer { self.inFlightMedia.remove(mxcURL) }
 
-            let cachedData = await Task.detached(priority: .utility) {
-                Self.loadCachedThumbnailDataFromDisk(mxcURL: mxcURL, subfolder: "omnia-media")
+            let cached = await Task.detached(priority: .utility) { () -> OmniaDecodedImage? in
+                guard let data = Self.loadCachedThumbnailDataFromDisk(
+                    mxcURL: mxcURL,
+                    subfolder: Self.mediaCacheFolder
+                ) else { return nil }
+                return Self.decodeImage(data, maxPixelSize: 560).map { OmniaDecodedImage(image: $0) }
             }.value
 
             guard self.isCurrentSession(creds) else { return }
-            if let cachedData, let cachedImage = NSImage(data: cachedData) {
-                self.storeMediaInMemory(cachedImage, for: mxcURL)
+            if let cached {
+                self.storeMediaInMemory(cached.image, for: mxcURL)
                 return
             }
 
@@ -2566,49 +4037,163 @@ final class OmniaManager: ObservableObject {
                 width: 260,
                 height: 160,
                 method: "scale"
-            ) else { return }
+            ) else {
+                if self.isCurrentSession(creds) { self.markLoadFailed(mxcURL) }
+                return
+            }
 
-            guard self.isCurrentSession(creds), let image = NSImage(data: data) else { return }
+            let decoded = await Task.detached(priority: .utility) { () -> OmniaDecodedImage? in
+                Self.decodeImage(data, maxPixelSize: 560).map { OmniaDecodedImage(image: $0) }
+            }.value
+
+            guard self.isCurrentSession(creds) else { return }
+            guard let decoded else {
+                self.markLoadFailed(mxcURL)
+                return
+            }
 
             Task.detached(priority: .utility) {
-                Self.saveThumbnailDataToDisk(data: data, mxcURL: mxcURL, subfolder: "omnia-media")
+                Self.saveThumbnailDataToDisk(data: data, mxcURL: mxcURL, subfolder: Self.mediaCacheFolder)
             }
-            self.storeMediaInMemory(image, for: mxcURL)
+            self.noteDiskWrite()
+            self.storeMediaInMemory(decoded.image, for: mxcURL)
         }
     }
 
+    /// Evicts the least recently used images once the cap is reached.
     private func storeAvatarInMemory(_ image: NSImage, for mxcURL: String) {
-        if avatarImages.count >= maxCachedAvatars, let dropKey = avatarImages.keys.first {
-            avatarImages.removeValue(forKey: dropKey)
+        while avatarImages.count >= maxCachedAvatars, let victim = avatarLRU.leastRecentlyUsed() {
+            avatarImages.removeValue(forKey: victim)
+            avatarLRU.remove(victim)
         }
+        avatarLRU.touch(mxcURL)
         avatarImages[mxcURL] = image
     }
 
     private func storeMediaInMemory(_ image: NSImage, for mxcURL: String) {
-        if mediaImages.count >= maxCachedMedia, let dropKey = mediaImages.keys.first {
-            mediaImages.removeValue(forKey: dropKey)
+        while mediaImages.count >= maxCachedMedia, let victim = mediaLRU.leastRecentlyUsed() {
+            mediaImages.removeValue(forKey: victim)
+            mediaLRU.remove(victim)
         }
+        mediaLRU.touch(mxcURL)
         mediaImages[mxcURL] = image
     }
 
-    private nonisolated static func thumbnailDiskURL(for mxcURL: String, subfolder: String, createDir: Bool) -> URL? {
-        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        let dir = caches
-            .appendingPathComponent("com.theboredteam.boringNotch", isDirectory: true)
-            .appendingPathComponent(subfolder, isDirectory: true)
-        if createDir {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    // MARK: Full media (lightbox, playback, open)
+
+    /// Downloads the full media file (once; later calls reuse the cached copy) and returns its local URL.
+    func downloadMediaFile(mxc: String, fileName: String?) async -> URL? {
+        guard mxc.hasPrefix("mxc://"), let creds = credentials,
+              let destination = Self.mediaFileDiskURL(for: mxc, fileName: fileName) else { return nil }
+        if let running = inFlightDownloads[mxc] {
+            return await running.value
         }
 
+        let task = Task<URL?, Never> { [weak self] in
+            let exists = await Task.detached(priority: .utility) { () -> Bool in
+                guard FileManager.default.fileExists(atPath: destination.path) else { return false }
+                // Refresh the modification date so pruning evicts the least recently used files first.
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+                return true
+            }.value
+            if exists { return destination }
+
+            let downloaded = await OmniaMatrixService.downloadMediaFile(
+                credentials: creds,
+                mxcURL: mxc,
+                destination: destination
+            )
+            guard downloaded, let self, self.isCurrentSession(creds) else { return nil }
+            self.noteDiskWrite()
+            return destination
+        }
+        inFlightDownloads[mxc] = task
+        let result = await task.value
+        inFlightDownloads.removeValue(forKey: mxc)
+        return result
+    }
+
+    /// The full-size image for the lightbox (downloaded, then decoded off the main actor).
+    func loadFullImage(mxc: String, fileName: String?) async -> NSImage? {
+        guard let url = await downloadMediaFile(mxc: mxc, fileName: fileName) else { return nil }
+        let decoded = await Task.detached(priority: .userInitiated) { () -> OmniaDecodedImage? in
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+            return Self.decodeImage(data, maxPixelSize: 2400).map { OmniaDecodedImage(image: $0) }
+        }.value
+        return decoded?.image
+    }
+
+    /// Downloads a media file and opens it in the default app (video, audio, documents...).
+    func openMediaExternally(mxc: String, fileName: String?) async {
+        guard let url = await downloadMediaFile(mxc: mxc, fileName: fileName) else {
+            showSendError("Couldn't download the file")
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    // MARK: Disk cache helpers
+
+    private func noteDiskWrite() {
+        diskWritesSincePrune += 1
+        guard diskWritesSincePrune >= 40 else { return }
+        diskWritesSincePrune = 0
+        Task.detached(priority: .background) {
+            Self.pruneDiskCaches()
+        }
+    }
+
+    /// Decodes (and downsamples) image data. Pixel decoding happens here, not lazily on the main thread at draw time.
+    private nonisolated static func decodeImage(_ data: Data, maxPixelSize: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    private nonisolated static func cacheRootURL() -> URL? {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("com.theboredteam.boringNotch", isDirectory: true)
+    }
+
+    private nonisolated static func stableHash(_ string: String) -> String {
         // Stable FNV-1a 64-bit filename hash
         var hash: UInt64 = 0xcbf29ce484222325
-        for byte in mxcURL.utf8 {
+        for byte in string.utf8 {
             hash ^= UInt64(byte)
             hash = hash &* 0x100000001b3
         }
-        return dir.appendingPathComponent(String(format: "%016llx.img", hash))
+        return String(format: "%016llx", hash)
+    }
+
+    private nonisolated static func thumbnailDiskURL(for mxcURL: String, subfolder: String, createDir: Bool) -> URL? {
+        guard let root = cacheRootURL() else { return nil }
+        let dir = root.appendingPathComponent(subfolder, isDirectory: true)
+        if createDir {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir.appendingPathComponent(stableHash(mxcURL) + ".img")
+    }
+
+    /// `omnia-files/<hash>.<ext>`: the extension (from the file name) lets the default app open it.
+    private nonisolated static func mediaFileDiskURL(for mxcURL: String, fileName: String?) -> URL? {
+        guard let root = cacheRootURL() else { return nil }
+        let dir = root.appendingPathComponent(filesCacheFolder, isDirectory: true)
+        var ext = "bin"
+        if let fileName {
+            let candidate = (fileName as NSString).pathExtension.lowercased()
+            if !candidate.isEmpty, candidate.count <= 8, candidate.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                ext = candidate
+            }
+        }
+        return dir.appendingPathComponent(stableHash(mxcURL) + "." + ext)
     }
 
     private nonisolated static func loadCachedThumbnailDataFromDisk(mxcURL: String, subfolder: String) -> Data? {
@@ -2619,6 +4204,57 @@ final class OmniaManager: ObservableObject {
     private nonisolated static func saveThumbnailDataToDisk(data: Data, mxcURL: String, subfolder: String) {
         guard let url = thumbnailDiskURL(for: mxcURL, subfolder: subfolder, createDir: true) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    /// Deletes the oldest cached files until each cache folder is within its size budget.
+    private nonisolated static func pruneDiskCaches() {
+        guard let root = cacheRootURL() else { return }
+        for budget in diskCacheBudgets {
+            pruneDirectory(root.appendingPathComponent(budget.folder, isDirectory: true), maxBytes: budget.maxBytes)
+        }
+    }
+
+    private nonisolated static func pruneDirectory(_ directory: URL, maxBytes: Int64) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, date: Date, size: Int64)] = []
+        var total: Int64 = 0
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let size = Int64(values?.fileSize ?? 0)
+            entries.append((url, values?.contentModificationDate ?? Date.distantPast, size))
+            total += size
+        }
+        guard total > maxBytes else { return }
+
+        entries.sort { $0.date < $1.date }
+        for entry in entries {
+            if total <= maxBytes { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                total -= entry.size
+            }
+        }
+    }
+
+    /// Removes every cached avatar, thumbnail, downloaded file and pasted-image temp file (sign-out).
+    private nonisolated static func purgeDiskCaches() {
+        let fm = FileManager.default
+        if let root = cacheRootURL() {
+            for folder in [avatarCacheFolder, mediaCacheFolder, filesCacheFolder] {
+                try? fm.removeItem(at: root.appendingPathComponent(folder, isDirectory: true))
+            }
+        }
+        let tempDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        if let files = try? fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) {
+            for file in files where file.lastPathComponent.hasPrefix("omnia-paste-") {
+                try? fm.removeItem(at: file)
+            }
+        }
     }
 
     // MARK: Error Feedback

@@ -15,7 +15,8 @@ class BatteryActivityManager {
     var onTimeToFullChargeChange: ((Int) -> Void)?
 
     private var batterySource: CFRunLoopSource?
-    private var observers: [(BatteryEvent) -> Void] = []
+    private var observers: [(id: Int, handler: (BatteryEvent) -> Void)] = []
+    private var nextObserverId: Int = 0
     private var previousBatteryInfo: BatteryInfo?
     private var notificationQueue: [BatteryEvent] = []
     private var isProcessingNotifications = false
@@ -282,15 +283,16 @@ class BatteryActivityManager {
     /// - Parameter observer: The observer closure to be called on battery events
     /// - Returns: The ID of the observer for later removal
     func addObserver(_ observer: @escaping (BatteryEvent) -> Void) -> Int {
-        observers.append(observer)
-        return observers.count - 1
+        let id = nextObserverId
+        nextObserverId += 1
+        observers.append((id: id, handler: observer))
+        return id
     }
 
     /// Removes an observer by its ID
     /// - Parameter id: The ID of the observer to be removed
     func removeObserver(byId id: Int) {
-        guard id >= 0 && id < observers.count else { return }
-        observers.remove(at: id)
+        observers.removeAll { $0.id == id }
     }
     
     /// Notifies all observers of a battery event
@@ -299,7 +301,7 @@ class BatteryActivityManager {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             for observer in self.observers {
-                observer(event)
+                observer.handler(event)
             }
         }
     }

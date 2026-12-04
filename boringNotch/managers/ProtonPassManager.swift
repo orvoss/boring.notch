@@ -7,27 +7,162 @@ import AppKit
 import Combine
 import Defaults
 import Foundation
+import LocalAuthentication
 import SwiftUI
 
 extension Notification.Name {
+    /// Posted after a field is copied. `userInfo["viaShortcut"]` (Bool) says whether a ⌘1–⌘4 shortcut triggered it.
     static let protonPassDidCopy = Notification.Name("ProtonPassDidCopy")
     static let protonPassRequestClose = Notification.Name("ProtonPassRequestClose")
     static let protonPassFocusSearch = Notification.Name("ProtonPassFocusSearch")
 }
 
+extension Defaults.Keys {
+    /// Require Touch ID / the device password to reveal or copy secrets and to leave the lock screen.
+    static let protonPassRequireBiometrics = Key<Bool>("protonPassRequireBiometrics", default: false)
+    /// Rank logins matching the host of the frontmost browser's active tab first (uses Automation permission).
+    static let protonPassMatchBrowserTab = Key<Bool>("protonPassMatchBrowserTab", default: true)
+}
+
+// MARK: - Lightweight Notch State Slice
+
+/// Small observable slice for views that must react to Proton Pass state without observing the whole
+/// manager (`ContentView` keep-open logic, `BoringNotchSkyLightWindow` screen-recording privacy).
+@MainActor
+final class ProtonPassNotchState: ObservableObject {
+    /// True while the post-copy "stay open" countdown is running.
+    @Published var isKeepingNotchOpen: Bool = false
+    /// True while the Proton Pass tab is open with unlocked items, a secret is revealed or a generated
+    /// password is on screen. Windows should hide themselves from screen capture (`sharingType = .none`).
+    @Published var isSensitiveContentVisible: Bool = false
+}
+
+// MARK: - Action Status
+
+struct ProtonPassActionStatus: Equatable {
+    enum Kind: Equatable {
+        case progress
+        case success
+        case failure
+    }
+
+    let kind: Kind
+    let message: String
+}
+
+// MARK: - Active Browser Tab Resolver
+
+/// Reads the host of the frontmost browser's active tab via AppleScript. Runs on its own serial queue
+/// (never the main thread), keeps only the *host* (never the full URL), and fails silently when the user
+/// has not granted Automation permission.
+enum ProtonPassBrowserTabResolver {
+    private static let queue = DispatchQueue(label: "boringNotch.protonpass.browser-tab", qos: .userInitiated)
+
+    /// Bundle identifier -> AppleScript property naming the active tab.
+    private static let tabProperty: [String: String] = [
+        "com.apple.Safari": "current tab",
+        "com.apple.SafariTechnologyPreview": "current tab",
+        "com.kagi.kagimacOS": "current tab",          // Orion
+        "com.google.Chrome": "active tab",
+        "com.brave.Browser": "active tab",
+        "com.microsoft.edgemac": "active tab",
+        "com.vivaldi.Vivaldi": "active tab",
+        "company.thebrowser.Browser": "active tab",    // Arc
+    ]
+
+    private final class DenialCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var deniedAt: [String: Date] = [:]
+        /// Re-ask after a while in case the user granted permission in System Settings.
+        private let retryAfter: TimeInterval = 300
+
+        func isDenied(_ bundleID: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let date = deniedAt[bundleID] else { return false }
+            return Date().timeIntervalSince(date) < retryAfter
+        }
+
+        func markDenied(_ bundleID: String) {
+            lock.lock()
+            deniedAt[bundleID] = Date()
+            lock.unlock()
+        }
+    }
+
+    private static let denials = DenialCache()
+
+    static func isSupported(bundleID: String) -> Bool {
+        tabProperty[bundleID] != nil
+    }
+
+    private static func scriptSource(for bundleID: String) -> String? {
+        guard let property = tabProperty[bundleID] else { return nil }
+        return """
+        with timeout of 2 seconds
+            tell application id "\(bundleID)"
+                if (count of windows) is 0 then return ""
+                return URL of \(property) of front window
+            end tell
+        end timeout
+        """
+    }
+
+    /// Returns the lowercased host of the active tab, or `nil` (no permission, no window, non-web page, error).
+    static func activeTabHost(bundleID: String) async -> String? {
+        guard let source = scriptSource(for: bundleID), !denials.isDenied(bundleID) else { return nil }
+
+        return await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+            queue.async {
+                guard let script = NSAppleScript(source: source) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                var errorInfo: NSDictionary?
+                let result = script.executeAndReturnError(&errorInfo)
+                if let errorInfo {
+                    let code = (errorInfo["NSAppleScriptErrorNumber"] as? Int) ?? 0
+                    if code == -1743 {
+                        // errAEEventNotPermitted: Automation permission was not granted.
+                        denials.markDenied(bundleID)
+                    }
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: host(fromTabURL: result.stringValue))
+            }
+        }
+    }
+
+    static func host(fromTabURL raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        let lower = raw.lowercased()
+        guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return nil }
+        return ProtonPassSearchEngine.normalizedBrowserHost(ProtonPassItem.extractHost(from: raw))
+    }
+}
+
+// MARK: - Manager
+
 @MainActor
 final class ProtonPassManager: ObservableObject {
     static let shared = ProtonPassManager()
 
+    /// Lightweight slice for `ContentView` / the notch window (see `ProtonPassNotchState`).
+    let notchState = ProtonPassNotchState()
+
     // MARK: - Published State
 
-    @Published var authState: ProtonPassAuthState = .idle
+    @Published var authState: ProtonPassAuthState = .idle {
+        didSet { refreshNotchState() }
+    }
     @Published var detectedCLIPath: String?
     @Published var accountEmail: String?
     @Published var vaults: [ProtonPassVault] = []
     @Published var items: [ProtonPassItem] = [] {
         didSet {
-            recomputeAndSyncSelection()
+            recomputeAndSyncSelection(itemsChanged: true)
+            refreshNotchState()
         }
     }
     @Published var isLoading: Bool = false
@@ -55,25 +190,43 @@ final class ProtonPassManager: ObservableObject {
         }
     }
 
-    // Cached derived lists (recomputed only when their inputs change)
+    // Cached derived lists (categories only recompute when items change; the list when any input changes)
     @Published private(set) var availableCategories: [ProtonPassFilterCategory] = [.all]
     @Published private(set) var filteredItems: [ProtonPassItem] = []
     @Published private(set) var frontmostAppName: String? = nil
+    /// Host (e.g. `github.com`) of the frontmost browser's active tab, when it could be read.
+    @Published private(set) var activeBrowserHost: String? = nil
 
     // Selection & Detail
     @Published var selectedItemId: String?
     @Published private(set) var detailsCache: [String: ProtonPassItemDetail] = [:]
     @Published private(set) var fallbackTOTPCodes: [String: CachedFallbackTOTP] = [:]
-    @Published var revealedFieldIDs: Set<String> = []
+    @Published var revealedFieldIDs: Set<String> = [] {
+        didSet { refreshNotchState() }
+    }
     @Published var copiedFieldId: String?
     @Published var detailErrorMessage: String?
 
+    // Write actions (create / edit / pin / trash ...)
+    @Published private(set) var actionStatus: ProtonPassActionStatus?
+
     // Stay-Open Pin After Copy (deadline-based; no per-second publishing)
-    @Published private(set) var keepOpenDeadline: Date? = nil
+    @Published private(set) var keepOpenDeadline: Date? = nil {
+        didSet {
+            let isKeeping = keepOpenDeadline != nil
+            if notchState.isKeepingNotchOpen != isKeeping {
+                notchState.isKeepingNotchOpen = isKeeping
+            }
+        }
+    }
 
     var isKeepingNotchOpen: Bool {
         keepOpenDeadline != nil
     }
+
+    /// True after the user locked the session (or the screen locked with biometrics required): nothing is
+    /// fetched until they unlock again.
+    @Published private(set) var isAppLocked: Bool = false
 
     // MARK: - Private Tasks & State
 
@@ -81,17 +234,50 @@ final class ProtonPassManager: ObservableObject {
     private var fetchTask: Task<Void, Never>?
     private var detailTask: Task<Void, Never>?
     private var loginTask: Task<Void, Never>?
+    private var unlockTask: Task<Void, Never>?
+    private var logoutTask: Task<Void, Never>?
+    private var lockTask: Task<Void, Never>?
+    private var mutationTask: Task<Void, Never>?
+    private var tabOpenTask: Task<Void, Never>?
+    private var totpCopyTask: Task<Void, Never>?
+    private var fallbackTOTPTask: Task<Void, Never>?
+    private var browserHostTask: Task<Void, Never>?
     private var copiedFeedbackTask: Task<Void, Never>?
+    private var actionStatusClearTask: Task<Void, Never>?
     private var clipboardClearTask: Task<Void, Never>?
     private var keepOpenTask: Task<Void, Never>?
     private var closedSelectionRetentionTask: Task<Void, Never>?
     private var secretEvictionTask: Task<Void, Never>?
+
+    // Generation counters: a cancelled task must never clear state that a newer replacement owns.
+    private var refreshGeneration: UInt64 = 0
+    private var detailGeneration: UInt64 = 0
+    private var fallbackGeneration: UInt64 = 0
+    private var totpCopyGeneration: UInt64 = 0
+    private var mutationGeneration: UInt64 = 0
+    private var browserHostToken = UUID()
+    /// Bumped whenever the session is locked, signed out or wiped; in-flight tasks from an older epoch
+    /// drop their results instead of touching state or the clipboard.
+    private var sessionEpoch: UInt64 = 0
+
+    private var detailLoadingItemID: String?
+    private var fallbackTaskItemID: String?
+
     private var lastCopiedChangeCount: Int?
+    private var lastBiometricSuccess: Date?
     private var defaultsCancellables = Set<AnyCancellable>()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var recentItemIDs: [String] = []
-    private var fallbackFetchesInFlight: Set<String> = []
     private var suppressDerivedRecompute: Bool = false
+
+    /// True while the Proton Pass tab is on screen.
+    private var isTabActive: Bool = false
+    /// True once the tab was opened since the last notch close (so unrelated notch closes do nothing).
+    private var wasProtonPassActiveSinceLastClose: Bool = false
+    /// True while the selection was chosen automatically (top result) rather than by the user.
+    private var selectionIsAutomatic: Bool = true
+    /// Set by the view while a generated password is displayed.
+    private var isGeneratedSecretVisible: Bool = false
 
     /// Refresh vaults automatically if older than 5 minutes when tab opens.
     private let cacheTTL: TimeInterval = 300
@@ -99,8 +285,10 @@ final class ProtonPassManager: ObservableObject {
     /// Cached secrets (item details, fallback TOTP codes) are dropped after the notch has been closed this long.
     private let secretEvictionDelay: TimeInterval = 120
 
+    /// Window during which a successful biometric check is reused.
+    private let biometricGraceSeconds: TimeInterval = 60
+
     private init() {
-        detectedCLIPath = ProtonPassCLIService.resolveCLIPath(customPath: Defaults[.protonPassCustomCLIPath])
         recentItemIDs = Defaults[.protonPassRecentItemIDs]
 
         let workspaceCenter = NSWorkspace.shared.notificationCenter
@@ -115,11 +303,11 @@ final class ProtonPassManager: ObservableObject {
 
         Defaults.publisher(.protonPassCustomCLIPath)
             .dropFirst()
-            .sink { [weak self] change in
+            .sink { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
-                    self.detectedCLIPath = ProtonPassCLIService.resolveCLIPath(customPath: change.newValue)
-                    if self.detectedCLIPath == nil {
+                    let path = await self.resolveCLIPath(force: true)
+                    if path == nil {
                         self.authState = .notInstalled
                     } else if self.authState == .notInstalled {
                         self.authState = .idle
@@ -142,14 +330,53 @@ final class ProtonPassManager: ObservableObject {
                 }
             }
             .store(in: &defaultsCancellables)
+
+        // Probe the filesystem off the main actor.
+        Task { @MainActor [weak self] in
+            _ = await self?.resolveCLIPath()
+        }
+    }
+
+    // MARK: - CLI Path
+
+    /// Resolves (with a short cache, off the main actor) and publishes `detectedCLIPath`.
+    @discardableResult
+    private func resolveCLIPath(force: Bool = false) async -> String? {
+        let path = await ProtonPassCLIService.resolveCLIPathCached(
+            customPath: Defaults[.protonPassCustomCLIPath],
+            forceRefresh: force
+        )
+        if detectedCLIPath != path {
+            detectedCLIPath = path
+        }
+        return path
+    }
+
+    // MARK: - Notch State
+
+    private func refreshNotchState() {
+        let hasUnlockedItems = authState == .authenticated && !items.isEmpty
+        let visible = isTabActive && (hasUnlockedItems || !revealedFieldIDs.isEmpty || isGeneratedSecretVisible)
+        if notchState.isSensitiveContentVisible != visible {
+            notchState.isSensitiveContentVisible = visible
+        }
+    }
+
+    /// Called by the view while a generated password / passphrase is on screen.
+    func setGeneratedSecretVisible(_ visible: Bool) {
+        guard isGeneratedSecretVisible != visible else { return }
+        isGeneratedSecretVisible = visible
+        refreshNotchState()
     }
 
     // MARK: - Derived Lists
 
-    private func recomputeDerivedLists() {
-        let categories = ProtonPassSearchEngine.availableCategories(for: items)
-        if categories != availableCategories {
-            availableCategories = categories
+    private func recomputeDerivedLists(itemsChanged: Bool = false) {
+        if itemsChanged {
+            let categories = ProtonPassSearchEngine.availableCategories(for: items)
+            if categories != availableCategories {
+                availableCategories = categories
+            }
         }
         filteredItems = ProtonPassSearchEngine.filterAndRank(
             items: items,
@@ -157,23 +384,79 @@ final class ProtonPassManager: ObservableObject {
             category: selectedCategory,
             vaultShareId: selectedVaultShareId,
             recentIDs: recentItemIDs,
-            frontmostAppName: frontmostAppName
+            frontmostAppName: frontmostAppName,
+            activeBrowserHost: activeBrowserHost
         )
     }
 
-    private func recomputeAndSyncSelection() {
+    private func recomputeAndSyncSelection(itemsChanged: Bool = false) {
         guard !suppressDerivedRecompute else { return }
-        recomputeDerivedLists()
+        recomputeDerivedLists(itemsChanged: itemsChanged)
         syncSelectionWithFilteredItems()
     }
 
+    /// Records the app that was frontmost when the notch was invoked and, for browsers, resolves the
+    /// active tab's host once for this activation.
     func captureFrontmostApp(_ appName: String?) {
-        guard appName != frontmostAppName else { return }
-        frontmostAppName = appName
-        recomputeAndSyncSelection()
+        let appChanged = appName != frontmostAppName
+        if appChanged {
+            frontmostAppName = appName
+            activeBrowserHost = nil
+        }
+        resolveBrowserHost(forAppNamed: appName)
+        if appChanged {
+            recomputeAndSyncSelection()
+        }
+    }
+
+    private func browserBundleIdentifier(forAppNamed name: String) -> String? {
+        let workspace = NSWorkspace.shared
+        if let front = workspace.frontmostApplication,
+           front.localizedName == name,
+           let id = front.bundleIdentifier {
+            return id
+        }
+        return workspace.runningApplications.first {
+            $0.localizedName == name && $0.activationPolicy == .regular && $0.bundleIdentifier != nil
+        }?.bundleIdentifier
+    }
+
+    private func resolveBrowserHost(forAppNamed appName: String?) {
+        browserHostTask?.cancel()
+        browserHostTask = nil
+
+        guard Defaults[.protonPassMatchBrowserTab],
+              let appName,
+              ProtonPassSearchEngine.isBrowserAppName(appName),
+              let bundleID = browserBundleIdentifier(forAppNamed: appName),
+              ProtonPassBrowserTabResolver.isSupported(bundleID: bundleID) else {
+            if activeBrowserHost != nil {
+                activeBrowserHost = nil
+                recomputeAndSyncSelection()
+            }
+            return
+        }
+
+        let token = UUID()
+        browserHostToken = token
+        browserHostTask = Task { [weak self] in
+            let host = await ProtonPassBrowserTabResolver.activeTabHost(bundleID: bundleID)
+            guard let self, !Task.isCancelled, self.browserHostToken == token else { return }
+            guard self.activeBrowserHost != host else { return }
+            self.activeBrowserHost = host
+            // Re-rank; if the user has not picked anything yet, jump to the best match for this site.
+            if self.selectionIsAutomatic {
+                self.selectedItemId = nil
+            }
+            self.recomputeAndSyncSelection()
+        }
     }
 
     // MARK: - Computed Selection
+
+    private var currentSelectionID: String? {
+        selectedItemId ?? filteredItems.first?.id
+    }
 
     var selectedItem: ProtonPassItem? {
         guard let selectedItemId else { return filteredItems.first }
@@ -189,6 +472,10 @@ final class ProtonPassManager: ObservableObject {
     // MARK: - Lifecycle Hooks
 
     func handleTabOpened() {
+        isTabActive = true
+        wasProtonPassActiveSinceLastClose = true
+        refreshNotchState()
+
         closedSelectionRetentionTask?.cancel()
         closedSelectionRetentionTask = nil
         secretEvictionTask?.cancel()
@@ -200,78 +487,172 @@ final class ProtonPassManager: ObservableObject {
             captureFrontmostApp(app.localizedName)
         }
 
-        detectedCLIPath = ProtonPassCLIService.resolveCLIPath(customPath: Defaults[.protonPassCustomCLIPath])
-
-        guard detectedCLIPath != nil else {
-            authState = .notInstalled
+        if isAppLocked {
+            // Stay on the lock screen until the user unlocks.
             return
         }
 
-        if case .loggingIn = authState {
-            return
-        }
+        tabOpenTask?.cancel()
+        tabOpenTask = Task { [weak self] in
+            guard let self else { return }
+            let path = await self.resolveCLIPath()
+            guard !Task.isCancelled else { return }
 
-        let needsFetch: Bool
-        if items.isEmpty {
-            needsFetch = true
-        } else if let lastUpdated, Date().timeIntervalSince(lastUpdated) > cacheTTL {
-            needsFetch = true
-        } else {
-            needsFetch = false
-        }
+            guard path != nil else {
+                self.authState = .notInstalled
+                return
+            }
 
-        if needsFetch && !isLoading {
-            refresh(force: false)
-        } else {
-            syncSelectionWithFilteredItems()
-            if let item = selectedItem {
-                ensureDetailLoaded(for: item)
+            if case .loggingIn = self.authState {
+                return
+            }
+
+            let needsFetch: Bool
+            if self.items.isEmpty {
+                needsFetch = true
+            } else if let lastUpdated = self.lastUpdated, Date().timeIntervalSince(lastUpdated) > self.cacheTTL {
+                needsFetch = true
+            } else {
+                needsFetch = false
+            }
+
+            if needsFetch && !self.isLoading {
+                self.refresh(force: false)
+            } else {
+                self.syncSelectionWithFilteredItems()
+                if let item = self.selectedItem {
+                    self.ensureDetailLoaded(for: item)
+                }
             }
         }
     }
 
-    func handleNotchClosed() {
-        revealedFieldIDs.removeAll()
-        cancelKeepOpen()
+    /// Called by the view when the Proton Pass tab leaves the screen while the notch may stay open.
+    func handleTabHidden() {
+        isTabActive = false
+        isGeneratedSecretVisible = false
+        if !revealedFieldIDs.isEmpty {
+            revealedFieldIDs.removeAll()
+        }
+        refreshNotchState()
+    }
 
-        closedSelectionRetentionTask?.cancel()
-        closedSelectionRetentionTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(60))
-            guard let self, !Task.isCancelled else { return }
-            self.suppressDerivedRecompute = true
-            self.searchQuery = ""
-            self.selectedCategory = .all
-            self.selectedVaultShareId = nil
-            self.frontmostAppName = nil
-            self.selectedItemId = nil
-            self.suppressDerivedRecompute = false
-            self.recomputeDerivedLists()
+    private var hasCachedSensitiveData: Bool {
+        !detailsCache.isEmpty
+            || !fallbackTOTPCodes.isEmpty
+            || !revealedFieldIDs.isEmpty
+            || lastCopiedChangeCount != nil
+    }
+
+    /// Called on every notch close. Closes unrelated to Proton Pass must not push out eviction, so the
+    /// selection-retention and eviction timers are only armed when Proton Pass was actually used since the
+    /// last close, and an already-running eviction timer is never restarted.
+    func handleNotchClosed() {
+        let wasActive = wasProtonPassActiveSinceLastClose
+        wasProtonPassActiveSinceLastClose = false
+        isTabActive = false
+        isGeneratedSecretVisible = false
+        if !revealedFieldIDs.isEmpty {
+            revealedFieldIDs.removeAll()
+        }
+        refreshNotchState()
+
+        if wasActive {
+            cancelKeepOpen()
+
+            closedSelectionRetentionTask?.cancel()
+            closedSelectionRetentionTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(60))
+                guard let self, !Task.isCancelled else { return }
+                self.suppressDerivedRecompute = true
+                self.searchQuery = ""
+                self.selectedCategory = .all
+                self.selectedVaultShareId = nil
+                self.frontmostAppName = nil
+                self.activeBrowserHost = nil
+                self.selectedItemId = nil
+                self.selectionIsAutomatic = true
+                self.suppressDerivedRecompute = false
+                self.recomputeDerivedLists()
+            }
         }
 
-        secretEvictionTask?.cancel()
+        guard hasCachedSensitiveData, secretEvictionTask == nil else { return }
         let evictionDelay = secretEvictionDelay
         secretEvictionTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(evictionDelay))
             guard let self, !Task.isCancelled else { return }
             self.evictSensitiveCache()
+            self.secretEvictionTask = nil
         }
     }
 
-    /// Drops decrypted details and generated codes; item metadata stays so reopening is instant
-    /// and the selected item's detail is lazily re-fetched.
+    /// Drops every decrypted detail, generated code and reveal state; item metadata (titles, usernames,
+    /// URLs) stays so reopening is instant and the selected item's detail is lazily re-fetched.
     private func evictSensitiveCache() {
+        detailTask?.cancel()
+        detailTask = nil
+        detailGeneration &+= 1
+        detailLoadingItemID = nil
+        isLoadingDetail = false
+        cancelItemScopedTasks()
+
         detailsCache = [:]
         fallbackTOTPCodes = [:]
         revealedFieldIDs.removeAll()
+        detailErrorMessage = nil
+        copiedFieldId = nil
+        lastBiometricSuccess = nil
     }
 
-    func handleScreenLocked() {
+    /// Cancels work tied to the currently selected item (fallback TOTP fetches, pending TOTP copies).
+    private func cancelItemScopedTasks() {
+        fallbackTOTPTask?.cancel()
+        fallbackTOTPTask = nil
+        fallbackTaskItemID = nil
+        fallbackGeneration &+= 1
+
+        totpCopyTask?.cancel()
+        totpCopyTask = nil
+        totpCopyGeneration &+= 1
+    }
+
+    /// Invalidates every in-flight task so none can write results (or touch the clipboard) afterwards.
+    private func invalidateSession() {
+        sessionEpoch &+= 1
+
         fetchTask?.cancel()
+        fetchTask = nil
+        refreshGeneration &+= 1
+        isLoading = false
+
+        tabOpenTask?.cancel()
+        tabOpenTask = nil
+
         detailTask?.cancel()
+        detailTask = nil
+        detailGeneration &+= 1
+        detailLoadingItemID = nil
+        isLoadingDetail = false
+
+        unlockTask?.cancel()
+        unlockTask = nil
+        mutationTask?.cancel()
+        mutationTask = nil
+        mutationGeneration &+= 1
+        browserHostTask?.cancel()
+        browserHostTask = nil
+        browserHostToken = UUID()
+        cancelItemScopedTasks()
+    }
+
+    /// Wipes every cached item, detail, code and pending timer (used by screen lock, lock and sign-out).
+    private func wipeAllCachedData() {
         keepOpenTask?.cancel()
         closedSelectionRetentionTask?.cancel()
         secretEvictionTask?.cancel()
         secretEvictionTask = nil
+        invalidateSession()
 
         suppressDerivedRecompute = true
         keepOpenDeadline = nil
@@ -279,19 +660,25 @@ final class ProtonPassManager: ObservableObject {
         vaults = []
         detailsCache = [:]
         fallbackTOTPCodes = [:]
-        fallbackFetchesInFlight.removeAll()
         revealedFieldIDs.removeAll()
         selectedItemId = nil
+        selectionIsAutomatic = true
         searchQuery = ""
         selectedCategory = .all
         selectedVaultShareId = nil
         frontmostAppName = nil
+        activeBrowserHost = nil
         copiedFieldId = nil
+        detailErrorMessage = nil
+        actionStatus = nil
         lastUpdated = nil
+        lastBiometricSuccess = nil
+        isGeneratedSecretVisible = false
         suppressDerivedRecompute = false
-        recomputeDerivedLists()
+        recomputeDerivedLists(itemsChanged: true)
+        refreshNotchState()
 
-        // Immediately wipe concealed secret from clipboard if we put it there
+        // Immediately wipe a concealed secret from the clipboard if we put it there.
         if let expectedChangeCount = lastCopiedChangeCount,
            NSPasteboard.general.changeCount == expectedChangeCount {
             NSPasteboard.general.clearContents()
@@ -300,21 +687,116 @@ final class ProtonPassManager: ObservableObject {
         clipboardClearTask?.cancel()
     }
 
+    func handleScreenLocked() {
+        wipeAllCachedData()
+        if Defaults[.protonPassRequireBiometrics], detectedCLIPath != nil, authState == .authenticated {
+            isAppLocked = true
+            authState = .sessionLocked
+        }
+    }
+
+    // MARK: - Lock / Biometrics
+
+    /// Locks Proton Pass now: asks pass-cli to lock its session (best effort; ignored on older builds),
+    /// wipes every cached secret and shows the lock screen.
+    func lockSession() {
+        let cliPath = detectedCLIPath
+        wipeAllCachedData()
+        isAppLocked = true
+        errorMessage = nil
+        authState = .sessionLocked
+
+        lockTask?.cancel()
+        if let cliPath {
+            lockTask = Task { [weak self] in
+                _ = try? await self?.cli.lockSession(cliPath: cliPath)
+            }
+        }
+    }
+
+    var isBiometricUnlockAvailable: Bool {
+        var error: NSError?
+        return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &error)
+    }
+
+    /// Prompts for Touch ID (falling back to the device password). A device with no passcode set cannot
+    /// authenticate at all; the gate then does not apply.
+    private func authenticateWithBiometrics(reason: String) async -> Bool {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            return (error as? LAError)?.code == .passcodeNotSet
+        }
+        do {
+            return try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+        } catch {
+            return false
+        }
+    }
+
+    /// Runs `action` immediately when no gate applies (or one passed within the grace window), otherwise
+    /// after a successful biometric check.
+    private func gateSecretAccess(reason: String, _ action: @escaping @MainActor () -> Void) {
+        guard Defaults[.protonPassRequireBiometrics] else {
+            action()
+            return
+        }
+        if let last = lastBiometricSuccess, Date().timeIntervalSince(last) < biometricGraceSeconds {
+            action()
+            return
+        }
+        let epoch = sessionEpoch
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.authenticateWithBiometrics(reason: reason)
+            guard epoch == self.sessionEpoch else { return }
+            if ok {
+                self.lastBiometricSuccess = Date()
+                action()
+            } else {
+                self.errorMessage = "Authentication failed."
+            }
+        }
+    }
+
+    /// Leaves the app-level lock screen (Touch ID first when required), then reloads the vaults. If the
+    /// pass-cli session itself is locked the passphrase prompt stays.
+    func unlockWithBiometrics() {
+        guard isAppLocked else {
+            refresh(force: true)
+            return
+        }
+        guard Defaults[.protonPassRequireBiometrics] else {
+            isAppLocked = false
+            refresh(force: true)
+            return
+        }
+        let epoch = sessionEpoch
+        Task { [weak self] in
+            guard let self else { return }
+            let ok = await self.authenticateWithBiometrics(reason: "Unlock Proton Pass")
+            guard epoch == self.sessionEpoch else { return }
+            if ok {
+                self.lastBiometricSuccess = Date()
+                self.isAppLocked = false
+                self.errorMessage = nil
+                self.refresh(force: true)
+            } else {
+                self.errorMessage = "Authentication failed."
+            }
+        }
+    }
+
     // MARK: - Refresh & Auth
 
     func refresh(force: Bool = true) {
-        if cli.isLoginInProgress {
-            return
-        }
-
-        detectedCLIPath = ProtonPassCLIService.resolveCLIPath(customPath: Defaults[.protonPassCustomCLIPath])
-        guard let cliPath = detectedCLIPath else {
-            authState = .notInstalled
-            isLoading = false
+        if cli.isLoginInProgress || isAppLocked {
             return
         }
 
         fetchTask?.cancel()
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         isLoading = true
         errorMessage = nil
         if items.isEmpty && authState != .authenticated {
@@ -323,13 +805,28 @@ final class ProtonPassManager: ObservableObject {
 
         fetchTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                let result = try await self.cli.fetchAllVaultsAndItems(cliPath: cliPath)
-                guard !Task.isCancelled else { return }
 
-                // Prune details for items that no longer exist, then overlay fresh hydrated details
-                let validIDs = Set(result.items.map(\.id))
-                var mergedDetails = self.detailsCache.filter { validIDs.contains($0.key) }
+            guard let cliPath = await self.resolveCLIPath(force: force) else {
+                guard generation == self.refreshGeneration else { return }
+                self.authState = .notInstalled
+                self.isLoading = false
+                return
+            }
+
+            do {
+                let result = try await self.cli.fetchAllVaultsAndItems(
+                    cliPath: cliPath,
+                    includeAccountEmail: self.accountEmail == nil
+                )
+                guard !Task.isCancelled, generation == self.refreshGeneration else { return }
+
+                // Keep details only for items that still exist and have not been modified elsewhere;
+                // then overlay any freshly hydrated details.
+                let freshByID = Dictionary(result.items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                var mergedDetails = self.detailsCache.filter { entry in
+                    guard let fresh = freshByID[entry.key] else { return false }
+                    return fresh.modifiedAt == entry.value.item.modifiedAt
+                }
                 for (key, detail) in result.details {
                     mergedDetails[key] = detail
                 }
@@ -343,6 +840,9 @@ final class ProtonPassManager: ObservableObject {
                 self.items = result.items
                 self.authState = .authenticated
                 self.lastUpdated = Date()
+                if let email = result.accountEmail, !email.isEmpty {
+                    self.accountEmail = email
+                }
                 if result.partialErrors.isEmpty {
                     self.errorMessage = nil
                 } else {
@@ -356,15 +856,12 @@ final class ProtonPassManager: ObservableObject {
                 if let current = self.selectedItem {
                     self.ensureDetailLoaded(for: current)
                 }
-
-                // Best-effort account email fetch for Settings display
-                if self.accountEmail == nil {
-                    self.accountEmail = try? await self.cli.checkSession(cliPath: cliPath)
-                }
             } catch is CancellationError {
-                self.isLoading = false
+                if generation == self.refreshGeneration {
+                    self.isLoading = false
+                }
             } catch let cliError as ProtonPassCLIError {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, generation == self.refreshGeneration else { return }
                 self.isLoading = false
                 switch cliError {
                 case .notInstalled:
@@ -383,7 +880,7 @@ final class ProtonPassManager: ObservableObject {
                     }
                 }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, generation == self.refreshGeneration else { return }
                 self.isLoading = false
                 if self.items.isEmpty {
                     self.authState = .error(error.localizedDescription)
@@ -395,19 +892,22 @@ final class ProtonPassManager: ObservableObject {
     }
 
     func startBrowserLogin() {
-        detectedCLIPath = ProtonPassCLIService.resolveCLIPath(customPath: Defaults[.protonPassCustomCLIPath])
-        guard let cliPath = detectedCLIPath else {
-            authState = .notInstalled
-            return
-        }
-
         fetchTask?.cancel()
+        fetchTask = nil
+        refreshGeneration &+= 1
+        isLoading = false
         loginTask?.cancel()
         errorMessage = nil
+        isAppLocked = false
         authState = .loggingIn(url: nil, isFinishing: false)
 
         loginTask = Task { [weak self] in
             guard let self else { return }
+            guard let cliPath = await self.resolveCLIPath(force: true) else {
+                guard !Task.isCancelled else { return }
+                self.authState = .notInstalled
+                return
+            }
             do {
                 try await self.cli.startBrowserLogin(
                     cliPath: cliPath,
@@ -415,7 +915,9 @@ final class ProtonPassManager: ObservableObject {
                         Task { @MainActor in
                             guard let self else { return }
                             // pass-cli already opens the default browser; the UI offers a manual "open link" button.
-                            self.authState = .loggingIn(url: urlString, isFinishing: false)
+                            if case .loggingIn = self.authState {
+                                self.authState = .loggingIn(url: urlString, isFinishing: false)
+                            }
                         }
                     },
                     onFinishing: { [weak self] in
@@ -449,20 +951,35 @@ final class ProtonPassManager: ObservableObject {
         authState = .notAuthenticated
     }
 
+    /// Unlocks the pass-cli session. The code is passed through verbatim: passphrases may deliberately
+    /// start or end with spaces, so nothing is trimmed.
     func unlockSession(code: String) {
-        guard let cliPath = detectedCLIPath else { return }
-        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !code.isEmpty else { return }
 
+        unlockTask?.cancel()
+        let epoch = sessionEpoch
         isLoading = true
         errorMessage = nil
-        Task { [weak self] in
+        unlockTask = Task { [weak self] in
             guard let self else { return }
-            do {
-                try await self.cli.unlockSession(cliPath: cliPath, code: trimmed)
+            guard let cliPath = await self.resolveCLIPath() else {
+                guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
                 self.isLoading = false
+                self.authState = .notInstalled
+                return
+            }
+            do {
+                try await self.cli.unlockSession(cliPath: cliPath, code: code)
+                guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
+                self.isLoading = false
+                self.isAppLocked = false
                 self.refresh(force: true)
+            } catch is CancellationError {
+                if epoch == self.sessionEpoch {
+                    self.isLoading = false
+                }
             } catch {
+                guard !Task.isCancelled, epoch == self.sessionEpoch else { return }
                 self.isLoading = false
                 self.errorMessage = error.localizedDescription
             }
@@ -471,10 +988,12 @@ final class ProtonPassManager: ObservableObject {
 
     func logout() {
         guard let cliPath = detectedCLIPath else { return }
-        Task { [weak self] in
+        logoutTask?.cancel()
+        logoutTask = Task { [weak self] in
             guard let self else { return }
             _ = try? await self.cli.logout(cliPath: cliPath, force: false)
-            self.handleScreenLocked()
+            self.wipeAllCachedData()
+            self.isAppLocked = false
             self.accountEmail = nil
             self.authState = .notAuthenticated
         }
@@ -483,10 +1002,12 @@ final class ProtonPassManager: ObservableObject {
     // MARK: - Selection & Detail Hydration
 
     func selectItem(_ item: ProtonPassItem) {
+        selectionIsAutomatic = false
         guard selectedItemId != item.id else {
             ensureDetailLoaded(for: item)
             return
         }
+        cancelItemScopedTasks()
         selectedItemId = item.id
         revealedFieldIDs.removeAll()
         detailErrorMessage = nil
@@ -523,7 +1044,9 @@ final class ProtonPassManager: ObservableObject {
             return
         }
         if let first = list.first {
+            cancelItemScopedTasks()
             selectedItemId = first.id
+            selectionIsAutomatic = true
             revealedFieldIDs.removeAll()
             detailErrorMessage = nil
             ensureDetailLoaded(for: first)
@@ -532,8 +1055,18 @@ final class ProtonPassManager: ObservableObject {
         }
     }
 
+    /// Loads the full (decrypted) item lazily. The vault listing carries metadata only, so secrets are
+    /// fetched here for the one item the user is looking at.
     func ensureDetailLoaded(for item: ProtonPassItem) {
         if let cached = detailsCache[item.id] {
+            // A load for a different item is no longer wanted once a cached item is shown.
+            if let loadingID = detailLoadingItemID, loadingID != item.id {
+                detailTask?.cancel()
+                detailTask = nil
+                detailGeneration &+= 1
+                detailLoadingItemID = nil
+                isLoadingDetail = false
+            }
             // If any TOTP field can't be generated locally, fetch fallback codes from the CLI
             if detailNeedsFallbackTOTP(cached, item: item) {
                 fetchFallbackTOTP(for: item)
@@ -542,7 +1075,13 @@ final class ProtonPassManager: ObservableObject {
         }
 
         guard let cliPath = detectedCLIPath else { return }
+        if detailLoadingItemID == item.id, detailTask != nil { return }
+
         detailTask?.cancel()
+        detailGeneration &+= 1
+        let generation = detailGeneration
+        let epoch = sessionEpoch
+        detailLoadingItemID = item.id
         isLoadingDetail = true
         detailErrorMessage = nil
 
@@ -556,17 +1095,36 @@ final class ProtonPassManager: ObservableObject {
                     itemId: item.itemId,
                     vaultName: item.vaultName
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, generation == self.detailGeneration, epoch == self.sessionEpoch else { return }
                 self.detailsCache[targetId] = detail
                 self.isLoadingDetail = false
+                self.detailLoadingItemID = nil
+                self.detailTask = nil
                 if self.detailNeedsFallbackTOTP(detail, item: item) {
                     self.fetchFallbackTOTP(for: item)
                 }
             } catch is CancellationError {
-                self.isLoadingDetail = false
+                if generation == self.detailGeneration {
+                    self.isLoadingDetail = false
+                    self.detailLoadingItemID = nil
+                }
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, generation == self.detailGeneration, epoch == self.sessionEpoch else { return }
                 self.isLoadingDetail = false
+                self.detailLoadingItemID = nil
+                self.detailTask = nil
+                if let cliError = error as? ProtonPassCLIError {
+                    switch cliError {
+                    case .sessionLocked:
+                        self.authState = .sessionLocked
+                        return
+                    case .notAuthenticated:
+                        self.authState = .notAuthenticated
+                        return
+                    default:
+                        break
+                    }
+                }
                 self.detailErrorMessage = error.localizedDescription
             }
         }
@@ -574,12 +1132,21 @@ final class ProtonPassManager: ObservableObject {
 
     private func fetchFallbackTOTP(for item: ProtonPassItem) {
         guard let cliPath = detectedCLIPath else { return }
-        let targetId = item.id
-        guard fallbackFetchesInFlight.insert(targetId).inserted else { return }
-        Task { [weak self] in
+        if fallbackTaskItemID == item.id, fallbackTOTPTask != nil { return }
+
+        fallbackTOTPTask?.cancel()
+        fallbackGeneration &+= 1
+        let generation = fallbackGeneration
+        let epoch = sessionEpoch
+        fallbackTaskItemID = item.id
+
+        fallbackTOTPTask = Task { [weak self] in
             guard let self else { return }
-            defer { self.fallbackFetchesInFlight.remove(targetId) }
-            if let codes = try? await self.cli.fetchTOTPCodes(cliPath: cliPath, shareId: item.shareId, itemId: item.itemId) {
+            let codes = try? await self.cli.fetchTOTPCodes(cliPath: cliPath, shareId: item.shareId, itemId: item.itemId)
+            guard !Task.isCancelled, generation == self.fallbackGeneration, epoch == self.sessionEpoch else { return }
+            self.fallbackTOTPTask = nil
+            self.fallbackTaskItemID = nil
+            if let codes {
                 self.storeFallbackTOTPCodes(codes, item: item)
             }
         }
@@ -589,13 +1156,25 @@ final class ProtonPassManager: ObservableObject {
         if revealedFieldIDs.contains(fieldId) {
             revealedFieldIDs.remove(fieldId)
         } else {
-            revealedFieldIDs.insert(fieldId)
+            gateSecretAccess(reason: "Reveal a secret from Proton Pass") { [weak self] in
+                self?.revealedFieldIDs.insert(fieldId)
+            }
         }
     }
 
-    // MARK: - Copy, Concealed Clipboard & 60s Keep-Open
+    // MARK: - Copy, Concealed Clipboard & Keep-Open
 
-    func copyField(_ field: ProtonPassCopyField, for item: ProtonPassItem) {
+    func copyField(_ field: ProtonPassCopyField, for item: ProtonPassItem, viaShortcut: Bool = false) {
+        if field.isConcealed {
+            gateSecretAccess(reason: "Copy a secret from Proton Pass") { [weak self] in
+                self?.copyFieldUnchecked(field, for: item, viaShortcut: viaShortcut)
+            }
+        } else {
+            copyFieldUnchecked(field, for: item, viaShortcut: viaShortcut)
+        }
+    }
+
+    private func copyFieldUnchecked(_ field: ProtonPassCopyField, for item: ProtonPassItem, viaShortcut: Bool) {
         let valueToCopy: String
         switch field.kind {
         case .totp:
@@ -606,8 +1185,8 @@ final class ProtonPassManager: ObservableObject {
             } else if let fallback = fallbackTOTP(for: item.id, fieldId: field.id) {
                 valueToCopy = fallback.code
             } else {
-                // Trigger async CLI fetch and copy once ready
-                copyTOTPViaCLI(field: field, item: item)
+                // Fetch the code from the CLI and copy once it arrives.
+                copyTOTPViaCLI(field: field, item: item, viaShortcut: viaShortcut)
                 return
             }
         case .cardNumber:
@@ -616,13 +1195,13 @@ final class ProtonPassManager: ObservableObject {
             valueToCopy = field.value
         }
 
-        performCopy(value: valueToCopy, fieldId: field.id, concealed: field.isConcealed, item: item)
+        performCopy(value: valueToCopy, fieldId: field.id, concealed: field.isConcealed, item: item, viaShortcut: viaShortcut)
     }
 
     func copyShortcutIndex(_ index: Int) {
         guard let item = selectedItem, let detail = selectedDetail else { return }
         if let field = detail.copyableFields.first(where: { $0.shortcutIndex == index }) {
-            copyField(field, for: item)
+            copyField(field, for: item, viaShortcut: true)
         }
     }
 
@@ -636,16 +1215,38 @@ final class ProtonPassManager: ObservableObject {
         }
     }
 
-    private func copyTOTPViaCLI(field: ProtonPassCopyField, item: ProtonPassItem) {
+    /// Copies a freshly generated password / passphrase (concealed, this Mac only, auto-cleared).
+    func copyGeneratedSecret(_ value: String) {
+        guard !value.isEmpty else { return }
+        let changeCount = writeToPasteboard(value, concealed: true)
+        lastCopiedChangeCount = changeCount
+        scheduleClipboardClear(changeCount: changeCount)
+        if Defaults[.enableHaptics] {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .default)
+        }
+    }
+
+    private func copyTOTPViaCLI(field: ProtonPassCopyField, item: ProtonPassItem, viaShortcut: Bool) {
         guard let cliPath = detectedCLIPath else { return }
-        Task { [weak self] in
+
+        totpCopyTask?.cancel()
+        totpCopyGeneration &+= 1
+        let generation = totpCopyGeneration
+        let epoch = sessionEpoch
+
+        totpCopyTask = Task { [weak self] in
             guard let self else { return }
-            guard let codes = try? await self.cli.fetchTOTPCodes(cliPath: cliPath, shareId: item.shareId, itemId: item.itemId) else {
-                return
-            }
+            let codes = try? await self.cli.fetchTOTPCodes(cliPath: cliPath, shareId: item.shareId, itemId: item.itemId)
+            // Only write to the clipboard if nothing changed while the CLI was working.
+            guard let codes,
+                  !Task.isCancelled,
+                  generation == self.totpCopyGeneration,
+                  epoch == self.sessionEpoch,
+                  self.currentSelectionID == item.id else { return }
+            self.totpCopyTask = nil
             self.storeFallbackTOTPCodes(codes, item: item, extraField: field)
             if let cached = self.fallbackTOTP(for: item.id, fieldId: field.id) {
-                self.performCopy(value: cached.code, fieldId: field.id, concealed: true, item: item)
+                self.performCopy(value: cached.code, fieldId: field.id, concealed: true, item: item, viaShortcut: viaShortcut)
             }
         }
     }
@@ -716,19 +1317,48 @@ final class ProtonPassManager: ObservableObject {
         }
     }
 
-    private func performCopy(value: String, fieldId: String, concealed: Bool, item: ProtonPassItem) {
+    // MARK: - Pasteboard
+
+    /// Writes `value` to the general pasteboard and returns the resulting change count. Concealed values are
+    /// kept on this Mac (`.currentHostOnly`, so they never sync through Universal Clipboard / Handoff) and
+    /// carry the community markers that make clipboard managers skip them.
+    private func writeToPasteboard(_ value: String, concealed: Bool) -> Int {
         let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
+        if concealed {
+            _ = pasteboard.prepareForNewContents(with: .currentHostOnly)
+        } else {
+            pasteboard.clearContents()
+        }
 
         let pbItem = NSPasteboardItem()
         pbItem.setString(value, forType: .string)
         if concealed {
             pbItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
             pbItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            pbItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"))
         }
         pasteboard.writeObjects([pbItem])
+        return pasteboard.changeCount
+    }
 
-        let changeCount = pasteboard.changeCount
+    private func scheduleClipboardClear(changeCount: Int) {
+        clipboardClearTask?.cancel()
+        let clearSeconds = Defaults[.protonPassClipboardClearSeconds]
+        guard clearSeconds > 0 else { return }
+        clipboardClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(clearSeconds))
+            guard let self, !Task.isCancelled else { return }
+            if NSPasteboard.general.changeCount == changeCount {
+                NSPasteboard.general.clearContents()
+                if self.lastCopiedChangeCount == changeCount {
+                    self.lastCopiedChangeCount = nil
+                }
+            }
+        }
+    }
+
+    private func performCopy(value: String, fieldId: String, concealed: Bool, item: ProtonPassItem, viaShortcut: Bool) {
+        let changeCount = writeToPasteboard(value, concealed: concealed)
         lastCopiedChangeCount = concealed ? changeCount : nil
 
         if Defaults[.enableHaptics] {
@@ -754,19 +1384,10 @@ final class ProtonPassManager: ObservableObject {
         }
 
         // Schedule concealed clipboard auto-clear
-        clipboardClearTask?.cancel()
-        let clearSeconds = Defaults[.protonPassClipboardClearSeconds]
-        if concealed && clearSeconds > 0 {
-            clipboardClearTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(clearSeconds))
-                guard let self, !Task.isCancelled else { return }
-                if NSPasteboard.general.changeCount == changeCount {
-                    NSPasteboard.general.clearContents()
-                    if self.lastCopiedChangeCount == changeCount {
-                        self.lastCopiedChangeCount = nil
-                    }
-                }
-            }
+        if concealed {
+            scheduleClipboardClear(changeCount: changeCount)
+        } else {
+            clipboardClearTask?.cancel()
         }
 
         // Keep notch open for configured duration (default 60s) so user can copy email -> password -> TOTP
@@ -775,8 +1396,12 @@ final class ProtonPassManager: ObservableObject {
             startKeepOpenTimer(seconds: keepOpenSeconds)
         }
 
-        // Notify ContentView to resign key focus so Cmd+V goes straight to the user's browser/app
-        NotificationCenter.default.post(name: .protonPassDidCopy, object: nil)
+        // Tell the view a copy happened (it decides whether to keep or hand back keyboard focus).
+        NotificationCenter.default.post(
+            name: .protonPassDidCopy,
+            object: nil,
+            userInfo: ["viaShortcut": viaShortcut]
+        )
     }
 
     func startKeepOpenTimer(seconds: Int) {
@@ -813,5 +1438,224 @@ final class ProtonPassManager: ObservableObject {
         recentItemIDs = recents
         Defaults[.protonPassRecentItemIDs] = recents
         recomputeDerivedLists()
+    }
+
+    // MARK: - Write Actions (create / edit / pin / favorite / trash / delete / alias)
+
+    /// Vaults an item can be created in (the "Shared with Me" pseudo vault is read-only).
+    var writableVaults: [ProtonPassVault] {
+        vaults.filter { $0.shareId != ProtonPassSearchEngine.sharedWithMeVaultID }
+    }
+
+    /// The vault new items go into by default: the filtered vault, else the first one.
+    var defaultWriteShareId: String? {
+        if let shareId = selectedVaultShareId, writableVaults.contains(where: { $0.shareId == shareId }) {
+            return shareId
+        }
+        return writableVaults.first?.shareId
+    }
+
+    func dismissActionStatus() {
+        actionStatusClearTask?.cancel()
+        actionStatus = nil
+    }
+
+    private func setActionStatus(_ kind: ProtonPassActionStatus.Kind, _ message: String) {
+        actionStatusClearTask?.cancel()
+        actionStatus = ProtonPassActionStatus(kind: kind, message: message)
+        guard kind != .progress else { return }
+        actionStatusClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(kind == .failure ? 6 : 3))
+            guard let self, !Task.isCancelled else { return }
+            self.actionStatus = nil
+        }
+    }
+
+    /// Runs one mutating CLI call, reports the outcome (unsupported subcommands get a friendly message),
+    /// then refreshes the vault list. `operation` may return text (an alias address) shown in the toast.
+    private func performMutation(
+        progress: String,
+        success: String,
+        invalidateItemID: String? = nil,
+        copyResultToClipboard: Bool = false,
+        operation: @escaping @Sendable (ProtonPassCLIService, String) async throws -> String?
+    ) {
+        guard let cliPath = detectedCLIPath else {
+            setActionStatus(.failure, "pass-cli was not found.")
+            return
+        }
+
+        mutationTask?.cancel()
+        mutationGeneration &+= 1
+        let generation = mutationGeneration
+        let epoch = sessionEpoch
+        setActionStatus(.progress, progress)
+
+        let service = cli
+        mutationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let detail = try await operation(service, cliPath)
+                guard !Task.isCancelled, generation == self.mutationGeneration, epoch == self.sessionEpoch else { return }
+                if let invalidateItemID {
+                    self.detailsCache.removeValue(forKey: invalidateItemID)
+                }
+                if copyResultToClipboard, let detail {
+                    _ = self.writeToPasteboard(detail, concealed: false)
+                }
+                self.setActionStatus(.success, detail.map { "\(success): \($0)" } ?? success)
+                self.refresh(force: false)
+            } catch is CancellationError {
+                if generation == self.mutationGeneration, self.actionStatus?.kind == .progress {
+                    self.actionStatus = nil
+                }
+            } catch {
+                guard !Task.isCancelled, generation == self.mutationGeneration, epoch == self.sessionEpoch else { return }
+                if let cliError = error as? ProtonPassCLIError {
+                    switch cliError {
+                    case .sessionLocked:
+                        self.authState = .sessionLocked
+                    case .notAuthenticated:
+                        self.authState = .notAuthenticated
+                    default:
+                        break
+                    }
+                }
+                self.setActionStatus(.failure, error.localizedDescription)
+            }
+        }
+    }
+
+    func createLogin(
+        shareId: String,
+        title: String,
+        username: String,
+        email: String,
+        password: String,
+        url: String
+    ) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else {
+            setActionStatus(.failure, "Enter a title.")
+            return
+        }
+        performMutation(progress: "Creating login...", success: "Login created") { service, cliPath in
+            try await service.createLogin(
+                cliPath: cliPath,
+                shareId: shareId,
+                title: cleanTitle,
+                username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+                email: email.trimmingCharacters(in: .whitespacesAndNewlines),
+                password: password,
+                url: url.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            return nil
+        }
+    }
+
+    func createNote(shareId: String, title: String, note: String) {
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else {
+            setActionStatus(.failure, "Enter a title.")
+            return
+        }
+        performMutation(progress: "Creating note...", success: "Note created") { service, cliPath in
+            try await service.createNote(cliPath: cliPath, shareId: shareId, title: cleanTitle, note: note)
+            return nil
+        }
+    }
+
+    /// Creates a Hide-My-Email alias; the address is copied to the clipboard when pass-cli reports it.
+    func createAlias(shareId: String, prefix: String, title: String) {
+        let cleanPrefix = prefix.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789._-")
+        guard !cleanPrefix.isEmpty, cleanPrefix.count <= 40,
+              cleanPrefix.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            setActionStatus(.failure, "Use letters, digits, dots, dashes or underscores (max 40).")
+            return
+        }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        performMutation(
+            progress: "Creating alias...",
+            success: "Alias created (copied)",
+            copyResultToClipboard: true
+        ) { service, cliPath in
+            try await service.createAlias(
+                cliPath: cliPath,
+                shareId: shareId,
+                prefix: cleanPrefix,
+                title: cleanTitle.isEmpty ? nil : cleanTitle
+            )
+        }
+    }
+
+    /// Edits non-secret fields (title, and username / email for logins).
+    func updateItem(_ item: ProtonPassItem, title: String, username: String, email: String) {
+        var fields: [String: String] = [:]
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else {
+            setActionStatus(.failure, "Enter a title.")
+            return
+        }
+        if cleanTitle != item.title { fields["title"] = cleanTitle }
+        if item.type == .login {
+            let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanUser != (item.username ?? "") { fields["username"] = cleanUser }
+            if cleanEmail != (item.email ?? "") { fields["email"] = cleanEmail }
+        }
+        guard !fields.isEmpty else {
+            setActionStatus(.success, "Nothing to change")
+            return
+        }
+        let shareId = item.shareId
+        let itemId = item.itemId
+        let updates = fields
+        performMutation(progress: "Saving...", success: "Saved", invalidateItemID: item.id) { service, cliPath in
+            try await service.updateItemFields(cliPath: cliPath, shareId: shareId, itemId: itemId, fields: updates)
+            return nil
+        }
+    }
+
+    func setPinned(_ item: ProtonPassItem, pinned: Bool) {
+        let shareId = item.shareId
+        let itemId = item.itemId
+        performMutation(
+            progress: pinned ? "Pinning..." : "Unpinning...",
+            success: pinned ? "Pinned" : "Unpinned"
+        ) { service, cliPath in
+            try await service.setPinned(cliPath: cliPath, shareId: shareId, itemId: itemId, pinned: pinned)
+            return nil
+        }
+    }
+
+    func setFavorite(_ item: ProtonPassItem, favorite: Bool) {
+        let shareId = item.shareId
+        let itemId = item.itemId
+        performMutation(
+            progress: favorite ? "Adding to favorites..." : "Removing from favorites...",
+            success: favorite ? "Added to favorites" : "Removed from favorites"
+        ) { service, cliPath in
+            try await service.setFavorite(cliPath: cliPath, shareId: shareId, itemId: itemId, favorite: favorite)
+            return nil
+        }
+    }
+
+    func trashItem(_ item: ProtonPassItem) {
+        let shareId = item.shareId
+        let itemId = item.itemId
+        performMutation(progress: "Moving to trash...", success: "Moved to trash", invalidateItemID: item.id) { service, cliPath in
+            try await service.trashItem(cliPath: cliPath, shareId: shareId, itemId: itemId)
+            return nil
+        }
+    }
+
+    func deleteItem(_ item: ProtonPassItem) {
+        let shareId = item.shareId
+        let itemId = item.itemId
+        performMutation(progress: "Deleting...", success: "Deleted", invalidateItemID: item.id) { service, cliPath in
+            try await service.deleteItem(cliPath: cliPath, shareId: shareId, itemId: itemId)
+            return nil
+        }
     }
 }

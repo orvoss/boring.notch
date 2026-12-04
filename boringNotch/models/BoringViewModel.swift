@@ -31,6 +31,7 @@ class BoringViewModel: NSObject, ObservableObject {
     @Published var edgeAutoOpenActive: Bool = false
     @Published var isHoveringCalendar: Bool = false
     @Published var isBatteryPopoverActive: Bool = false
+    @Published var isUpdatePopoverActive: Bool = false
     @Published private(set) var activeOmniaPopovers: Set<String> = []
     @Published var isSearchFieldActive: Bool = false
 
@@ -77,7 +78,9 @@ class BoringViewModel: NSObject, ObservableObject {
             .map { shelf, drag, general in
                 shelf || drag || general
             }
-            .assign(to: \.anyDropZoneTargeting, on: self)
+            .sink { [weak self] isTargeting in
+                self?.anyDropZoneTargeting = isTargeting
+            }
             .store(in: &cancellables)
         
         setupDetectorObserver()
@@ -220,6 +223,7 @@ class BoringViewModel: NSObject, ObservableObject {
         self.closedNotchSize = self.notchSize
         self.notchState = .closed
         self.isBatteryPopoverActive = false
+        self.isUpdatePopoverActive = false
         self.activeOmniaPopovers.removeAll()
         self.isSearchFieldActive = false
         self.coordinator.sneakPeek.show = false

@@ -22,7 +22,8 @@ struct OmniaClosedCallView: View {
     let alert: OmniaCallAlert
 
     @EnvironmentObject var vm: BoringViewModel
-    @ObservedObject var manager = OmniaManager.shared
+    /// Actions only: `alert` is passed in, so there is nothing to observe on the manager.
+    private let manager = OmniaManager.shared
 
     @State private var pulse = false
 
@@ -108,6 +109,16 @@ struct OmniaClosedCallView: View {
                     .foregroundStyle(.white)
                     .lineLimit(1)
 
+                // The phone number, unless the caller name already is the number.
+                if let number = displayNumber {
+                    Text(number)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.7))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .accessibilityLabel("Number \(number)")
+                }
+
                 Text(subtitle)
                     .font(.system(size: 10))
                     .foregroundStyle(callGreen.opacity(0.9))
@@ -136,6 +147,13 @@ struct OmniaClosedCallView: View {
         alert.app ?? alert.deviceName ?? (alert.isRinging ? "Incoming call" : "On call")
     }
 
+    private var displayNumber: String? {
+        guard let number = alert.number?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !number.isEmpty,
+              number != alert.callerName else { return nil }
+        return number
+    }
+
     // MARK: Animation
 
     private func updatePulse(_ ringing: Bool) {
@@ -157,7 +175,9 @@ struct OmniaClosedSneakPeekView: View {
     let item: OmniaSneakPeekItem
 
     @EnvironmentObject var vm: BoringViewModel
-    @ObservedObject var manager = OmniaManager.shared
+    /// Actions only; state comes from the small closed-notch slice.
+    private let manager = OmniaManager.shared
+    @ObservedObject private var state = OmniaManager.shared.closedNotchState
     @Default(.omniaHidePreviewText) var hidePreviewText
     @Default(.omniaShow2FABanner) var show2FABanner
 
@@ -179,7 +199,7 @@ struct OmniaClosedSneakPeekView: View {
     private var avatar: some View {
         OmniaAvatarView(
             name: item.chatName,
-            image: item.avatarMXC.flatMap { manager.avatarImages[$0] },
+            image: state.sneakPeekAvatar,
             networks: item.network.map { [$0] } ?? [],
             size: 20
         )
@@ -204,7 +224,7 @@ struct OmniaClosedSneakPeekView: View {
     // MARK: Verification code
 
     private func codeStrip(code: String) -> some View {
-        let copied = manager.copiedCodeFeedback == code
+        let copied = state.copiedCode == code
 
         return HStack(spacing: 8) {
             avatar
@@ -279,12 +299,28 @@ struct OmniaClosedSneakPeekView: View {
 
             Spacer(minLength: 4)
 
-            Text("Reply")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(OmniaBrand.purple)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(OmniaBrand.purple.opacity(0.28)))
+            Button {
+                openChatToReply()
+            } label: {
+                Text("Reply")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(OmniaBrand.purple)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(OmniaBrand.purple.opacity(0.28)))
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Reply to \(item.chatName)")
+            .help("Open this chat and reply")
+        }
+    }
+
+    /// Opens the notch straight into this chat with the composer focused.
+    private func openChatToReply() {
+        manager.openChatInNotch(roomID: item.roomID, focusComposer: true)
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.8)) {
+            vm.open()
         }
     }
 }
@@ -293,7 +329,8 @@ struct OmniaClosedSneakPeekView: View {
 
 struct OmniaClosedUnreadWingsView: View {
     @EnvironmentObject var vm: BoringViewModel
-    @ObservedObject var manager = OmniaManager.shared
+    /// Observes only the small closed-notch slice, so sync traffic never re-renders the idle notch.
+    @ObservedObject private var state = OmniaManager.shared.closedNotchState
 
     var body: some View {
         let wingWidth: CGFloat = 24
@@ -301,8 +338,8 @@ struct OmniaClosedUnreadWingsView: View {
         // closedNotchSize.width is the hardware aux-area gap + 4pt, giving ~2pt inner buffer
         // per side beside the physical notch while keeping the overall width compact.
         let centerSpacerWidth = max(0, vm.closedNotchSize.width)
-        let accent = manager.accentColor
-        let count = manager.totalUnreadCount
+        let accent = state.accentColor
+        let count = state.unreadCount
         let countText = count > 99 ? "99+" : "\(count)"
 
         HStack(spacing: 0) {

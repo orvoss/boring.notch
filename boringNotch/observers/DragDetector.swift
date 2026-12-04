@@ -25,6 +25,8 @@ final class DragDetector {
     private var mouseUpMonitor: Any?
 
     private var pasteboardChangeCount: Int = -1
+    private var lastPasteboardCheck: TimeInterval = 0
+    private let pasteboardCheckInterval: TimeInterval = 0.1
     private var isDragging: Bool = false
     private var isContentDragging: Bool = false
     private var hasEnteredNotchRegion: Bool = false
@@ -55,6 +57,7 @@ final class DragDetector {
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
             guard let self = self else { return }
             self.pasteboardChangeCount = self.dragPasteboard.changeCount
+            self.lastPasteboardCheck = 0
             self.isDragging = true
             self.isContentDragging = false
             self.hasEnteredNotchRegion = false
@@ -65,11 +68,21 @@ final class DragDetector {
             guard let self = self else { return }
             guard self.isDragging else { return }
 
-            let newContent = self.dragPasteboard.changeCount != self.pasteboardChangeCount
-            
-            // Detect if actual content is being dragged AND it's valid content
-            if newContent && !self.isContentDragging && self.hasValidDragContent() {
-                self.isContentDragging = true
+            // Pasteboard access is cross-process IPC, so don't hit it on every drag event.
+            // Only poll (throttled) until content drag is detected; after that, never.
+            if !self.isContentDragging {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastPasteboardCheck >= self.pasteboardCheckInterval {
+                    self.lastPasteboardCheck = now
+                    let currentChangeCount = self.dragPasteboard.changeCount
+                    if currentChangeCount != self.pasteboardChangeCount {
+                        // Remember this change count so invalid content is only inspected once.
+                        self.pasteboardChangeCount = currentChangeCount
+                        if self.hasValidDragContent() {
+                            self.isContentDragging = true
+                        }
+                    }
+                }
             }
 
             // Only process position when content is being dragged

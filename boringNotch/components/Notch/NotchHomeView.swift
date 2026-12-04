@@ -19,7 +19,7 @@ struct MusicPlayerView: View {
     var body: some View {
         HStack {
             AlbumArtView(vm: vm, albumArtNamespace: albumArtNamespace).padding(.all, 5)
-            MusicControlsView().drawingGroup().compositingGroup()
+            MusicControlsView().compositingGroup()
         }
     }
 }
@@ -44,19 +44,24 @@ struct AlbumArtView: View {
             : MusicPlayerImageSizes.cornerRadiusInset.closed
     }
 
+    // The glow is fully transparent while paused, so skip building (and blurring) it entirely.
+    @ViewBuilder
     private var albumArtBackground: some View {
-        Color.clear
-            .overlay {
-                Image(nsImage: musicManager.albumArt)
-                    .resizable()
-                    .scaledToFill()
-            }
-            .clipShape(RoundedRectangle(cornerRadius: albumArtCornerRadius))
-            .aspectRatio(1, contentMode: .fit)
-            .scaleEffect(x: 1.3, y: 1.4)
-            .rotationEffect(.degrees(92))
-            .blur(radius: 40)
-            .opacity(musicManager.isPlaying ? 0.5 : 0)
+        if musicManager.isPlaying {
+            Color.clear
+                .overlay {
+                    Image(nsImage: musicManager.albumArt)
+                        .resizable()
+                        .scaledToFill()
+                }
+                .clipShape(RoundedRectangle(cornerRadius: albumArtCornerRadius))
+                .aspectRatio(1, contentMode: .fit)
+                .scaleEffect(x: 1.3, y: 1.4)
+                .rotationEffect(.degrees(92))
+                .blur(radius: 40)
+                .opacity(0.5)
+                .transition(.opacity)
+        }
     }
 
     private var albumArtButton: some View {
@@ -76,12 +81,17 @@ struct AlbumArtView: View {
         }
     }
 
+    // Only shown while paused; when playing it would be fully transparent, so skip the blur work.
+    @ViewBuilder
     private var albumArtDarkOverlay: some View {
-        Rectangle()
-            .aspectRatio(1, contentMode: .fit)
-            .foregroundColor(Color.black)
-            .opacity(musicManager.isPlaying ? 0 : 0.8)
-            .blur(radius: 50)
+        if !musicManager.isPlaying {
+            Rectangle()
+                .aspectRatio(1, contentMode: .fit)
+                .foregroundColor(Color.black)
+                .opacity(0.8)
+                .blur(radius: 50)
+                .transition(.opacity)
+        }
     }
                 
 
@@ -157,7 +167,12 @@ struct MusicControlsView: View {
             )
             .fontWeight(.medium)
             if Defaults[.enableLyrics] {
-                TimelineView(.animation(minimumInterval: 0.25)) { timeline in
+                // Lyrics only need to tick while playing with synced lyrics; otherwise render statically.
+                TimelineView(
+                    .animation(
+                        minimumInterval: 0.25,
+                        paused: !(musicManager.isPlaying && !musicManager.syncedLyrics.isEmpty))
+                ) { timeline in
                     let currentElapsed: Double = {
                         guard musicManager.isPlaying else { return musicManager.elapsedTime }
                         let delta = timeline.date.timeIntervalSince(musicManager.timestampDate)
@@ -193,7 +208,12 @@ struct MusicControlsView: View {
     }
 
     private var musicSlider: some View {
-        TimelineView(.animation(minimumInterval: musicManager.playbackRate > 0 ? 0.1 : nil)) { timeline in
+        // Don't tick (10 Hz) while paused; state changes still re-render the slider.
+        TimelineView(
+            .animation(
+                minimumInterval: 0.1,
+                paused: !(musicManager.isPlaying && musicManager.playbackRate > 0))
+        ) { timeline in
             MusicSliderView(
                 sliderValue: $sliderValue,
                 duration: $musicManager.songDuration,
@@ -487,7 +507,7 @@ struct MusicSliderView: View {
         VStack {
             CustomSlider(
                 value: $sliderValue,
-                range: 0...duration,
+                range: 0...safeDuration,
                 color: Defaults[.sliderColor] == SliderColorEnum.albumArt
                     ? Color(nsColor: color).ensureMinimumBrightness(factor: 0.8)
                     : Defaults[.sliderColor] == SliderColorEnum.accent ? .effectiveAccent : .white,
@@ -500,7 +520,7 @@ struct MusicSliderView: View {
             HStack {
                 Text(timeString(from: sliderValue))
                 Spacer()
-                Text(timeString(from: duration))
+                Text(timeString(from: safeDuration))
             }
             .fontWeight(.medium)
             .foregroundColor(
@@ -509,13 +529,27 @@ struct MusicSliderView: View {
             )
             .font(.caption)
         }
-        .onChange(of: currentDate) {
-           guard !dragging, timestampDate.timeIntervalSince(lastDragged) > -1 else { return }
-            sliderValue = MusicManager.shared.estimatedPlaybackPosition(at: currentDate)
-        }
+        .onAppear { syncSliderValue() }
+        .onChange(of: currentDate) { syncSliderValue() }
+        // The timeline is paused while not playing, so also sync on state changes (track change, seek, pause).
+        .onChange(of: elapsedTime) { syncSliderValue() }
+        .onChange(of: timestampDate) { syncSliderValue() }
+        .onChange(of: isPlaying) { syncSliderValue() }
+    }
+
+    /// Duration clamped to a valid, finite, non-negative value (guards `0...duration` and division by zero).
+    private var safeDuration: Double {
+        duration.isFinite ? max(duration, 0) : 0
+    }
+
+    private func syncSliderValue() {
+        guard !dragging, timestampDate.timeIntervalSince(lastDragged) > -1 else { return }
+        let position = MusicManager.shared.estimatedPlaybackPosition(at: currentDate)
+        sliderValue = position.isFinite ? position : 0
     }
 
     func timeString(from seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "0:00" }
         let totalMinutes = Int(seconds) / 60
         let remainingSeconds = Int(seconds) % 60
         let hours = totalMinutes / 60
@@ -540,11 +574,12 @@ struct CustomSlider: View {
 
     var body: some View {
         GeometryReader { geometry in
-            let width = geometry.size.width
+            let width = max(geometry.size.width, 0)
             let height = CGFloat(dragging ? 9 : 5)
             let rangeSpan = range.upperBound - range.lowerBound
 
-            let progress = rangeSpan == .zero ? 0 : (value - range.lowerBound) / rangeSpan
+            let rawProgress = rangeSpan > 0 ? (value - range.lowerBound) / rangeSpan : 0
+            let progress = rawProgress.isFinite ? rawProgress : 0
             let filledTrackWidth = min(max(progress, 0), 1) * width
 
             ZStack(alignment: .leading) {
@@ -562,6 +597,8 @@ struct CustomSlider: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { gesture in
+                        // Nothing to drag on a zero-width track or an empty range (would divide by zero / produce NaN).
+                        guard width > 0, rangeSpan > 0 else { return }
                         withAnimation {
                             dragging = true
                         }
@@ -570,6 +607,7 @@ struct CustomSlider: View {
                         onDragChange?(value)
                     }
                     .onEnded { _ in
+                        guard width > 0, rangeSpan > 0 else { return }
                         onValueChange?(value)
                         dragging = false
                         lastDragged = Date()

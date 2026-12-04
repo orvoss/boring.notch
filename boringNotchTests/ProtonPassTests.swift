@@ -201,6 +201,7 @@ private func errorKind(_ error: ProtonPassCLIError) -> String {
     case .timeout: return "timeout"
     case .invalidOutput: return "invalidOutput"
     case .commandFailed: return "commandFailed"
+    case .unsupported: return "unsupported"
     }
 }
 
@@ -559,13 +560,13 @@ struct ProtonPassTestSuite {
         expectEqual(note.kind, .multiline)
         expectTrue(note.isConcealed)
 
-        // Search blob: metadata and notes in; secrets out.
+        // Search blob: non-secret metadata and field names in; secrets, notes and field values out.
         let blob = item.searchBlob
         expectEqual(blob, blob.lowercased(), "blob is lowercased")
-        for needle in ["github", "octocat", "octo@example.com", "gist.github.com", "my note", "hello world", "legacy value", "recovery", "pin"] {
+        for needle in ["github", "octocat", "octo@example.com", "gist.github.com", "recovery", "pin", "label", "legacy"] {
             expectContains(blob, needle)
         }
-        for secret in ["s3cr3t", "pin-secret", "legacyhiddenvalue", "sectionsecret", "jbswy3dpehpk3pxp"] {
+        for secret in ["s3cr3t", "pin-secret", "legacyhiddenvalue", "sectionsecret", "jbswy3dpehpk3pxp", "my note", "hello world", "legacy value"] {
             expectNotContains(blob, secret, "secret must not be indexed")
         }
     }
@@ -717,8 +718,9 @@ struct ProtonPassTestSuite {
 
         expectEqual(item.type, .note)
         expectTrue(item.hasNote)
-        expectEqual(item.summary, "Dear diary", "summary is the first non-empty line")
-        expectContains(item.searchBlob, tail, "the full note must be searchable (no truncation)")
+        expectNil(item.summary, "no part of the note body is used as a summary")
+        expectNotContains(item.searchBlob, tail, "the note body must not be searchable")
+        expectNotContains(item.searchBlob, "lorem")
         expectEqual(detail.note, longNote)
 
         expectEqual(detail.copyableFields.map(\.id), ["note"], "no duplicate NOTE entry for note items")
@@ -726,16 +728,12 @@ struct ProtonPassTestSuite {
         expectEqual(note.label, "SECURE NOTE")
         expectEqual(note.kind, .multiline)
         expectTrue(note.isConcealed)
+        expectTrue(note.isNoteBody, "note bodies are redacted until revealed")
         expectEqual(note.value, longNote)
         expectEqual(note.shortcutIndex, 1)
-
-        // Summary is capped at 48 characters.
-        let wide = String(repeating: "x", count: 100)
-        let (wideItem, _) = try parseOne(makeItemJSON(id: "n2", title: "Wide", payloadKey: "Note", payload: nil, note: wide))
-        expectEqual(wideItem.summary?.count, 48)
     }
 
-    func testLoginNoteIsSearchableAndConcealed() throws {
+    func testLoginNoteIsConcealedAndNotSearchable() throws {
         let tail = "loginnoteendmarker"
         let note = String(repeating: "remember this detail ", count: 20) + tail
         expectTrue(note.count > 300)
@@ -748,7 +746,7 @@ struct ProtonPassTestSuite {
             note: note
         )
         let (item, detail) = try parseOne(object)
-        expectContains(item.searchBlob, tail, "login notes are searchable in full")
+        expectNotContains(item.searchBlob, tail, "login notes are not indexed")
         expectTrue(item.hasNote)
 
         let noteField = try require(field(detail, "note"))
@@ -787,11 +785,11 @@ struct ProtonPassTestSuite {
         let blob = item.searchBlob
         for needle in [
             "ada lovelace", "1 analytical way, london, ldn, n1 9gu, uk", "+1 555 0100", "mathematician",
-            "ada@work.org", "ada@home.org", "engines ltd", "countess", "personal",
+            "ada@work.org", "ada@home.org", "engines ltd", "personal",
         ] {
             expectContains(blob, needle)
         }
-        for secret in ["123-45-6789", "p1234567", "dl998877", "9999-locker"] {
+        for secret in ["123-45-6789", "p1234567", "dl998877", "9999-locker", "countess"] {
             expectNotContains(blob, secret, "identity secret must not be indexed")
         }
 
@@ -1136,7 +1134,7 @@ struct ProtonPassTestSuite {
         // Clamping
         expectEqual(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=12")?.digits, 10)
         expectEqual(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=2")?.digits, 4)
-        expectEqual(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=0")?.period, 1)
+        expectNil(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=0"), "a zero period is invalid (never clamped to 1s)")
         expectEqual(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=abc&period=xyz")?.digits, 6)
 
         // Spaces, hyphens, lowercase and padding in the secret
@@ -1533,6 +1531,453 @@ struct ProtonPassTestSuite {
         expectEqual(ProtonPassItemType.allCases.count, 8)
     }
 
+    // MARK: - Hardening: TOTP, URLs, UTF-8, cards, search privacy
+
+    func testTOTPRejectsHotpAndInvalidPeriod() {
+        expectNil(TOTPGenerator.parse(uriOrSecret: "otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP&counter=1"), "HOTP is not supported")
+        expectNil(TOTPGenerator.parse(uriOrSecret: "OTPAUTH://HOTP/x?secret=JBSWY3DPEHPK3PXP"))
+        expectNil(TOTPGenerator.parse(uriOrSecret: "otpauth://steam/x?secret=JBSWY3DPEHPK3PXP"), "only the totp type is accepted")
+        expectNotNil(TOTPGenerator.parse(uriOrSecret: "otpauth://TOTP/x?secret=JBSWY3DPEHPK3PXP"), "type is case-insensitive")
+
+        expectNil(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=0"), "period 0 is invalid, not clamped to 1s")
+        expectNil(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=-30"))
+        expectEqual(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=abc")?.period, 30, "non-numeric periods default to 30")
+        expectEqual(TOTPGenerator.parse(uriOrSecret: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&period=45")?.period, 45)
+
+        // Directly constructed parameters with a zero period must not trap.
+        let zero = TOTPGenerator.Parameters(secret: Data("12345678901234567890".utf8), algorithm: .sha1, digits: 6, period: 0)
+        expectEqual(TOTPGenerator.generate(parameters: zero, at: Date(timeIntervalSince1970: 59)).period, 30)
+    }
+
+    func testTOTPAlgorithmNormalization() {
+        let base = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&algorithm="
+        let cases: [(String, TOTPGenerator.Algorithm)] = [
+            ("SHA1", .sha1), ("SHA-1", .sha1), ("sha-1", .sha1),
+            ("SHA256", .sha256), ("SHA-256", .sha256), ("sha-256", .sha256), ("Sha256", .sha256),
+            ("SHA512", .sha512), ("SHA-512", .sha512), ("sha-512", .sha512),
+            ("MD5", .sha1),
+        ]
+        for (raw, expected) in cases {
+            expectEqual(TOTPGenerator.parse(uriOrSecret: base + raw)?.algorithm, expected, raw)
+        }
+        expectEqual(TOTPGenerator.normalizedAlgorithm(nil), .sha1)
+        expectEqual(TOTPGenerator.normalizedAlgorithm(" SHA-512 "), .sha512)
+    }
+
+    func testExtractProtonLoginURLStripsTrailingPunctuation() {
+        let base = "https://account.proton.me/auth?code=abc&state=xyz"
+        for suffix in [")", "]", ".", ",", ";", ">", "\"", "'", ").", "),", ">.", ")."] {
+            let text = "Please open the following URL: (\(base)\(suffix)\n"
+            expectEqual(ProtonPassCLIService.extractProtonLoginURL(from: text), base, "suffix: \(suffix)")
+        }
+
+        // Balanced brackets are part of the URL.
+        let wiki = "https://account.proton.me/path_(1)?x=[2]"
+        expectEqual(ProtonPassCLIService.extractProtonLoginURL(from: "go to \(wiki)\n"), wiki)
+        expectEqual(ProtonPassCLIService.extractProtonLoginURL(from: "(\(wiki))\n"), wiki)
+
+        // A URL that may still be arriving is not returned.
+        expectNil(ProtonPassCLIService.extractProtonLoginURL(from: "Open https://account.proton.me/auth?cod"))
+        // Followed by whitespace on the same line counts as complete.
+        expectEqual(
+            ProtonPassCLIService.extractProtonLoginURL(from: "See https://account.proton.me/x?a=1 now"),
+            "https://account.proton.me/x?a=1"
+        )
+        // Later lines are found; other hosts are ignored.
+        expectEqual(
+            ProtonPassCLIService.extractProtonLoginURL(from: "Starting\nhttps://evil.example/x\nhttps://account.proton.me/ok\n"),
+            "https://account.proton.me/ok"
+        )
+        expectNil(ProtonPassCLIService.extractProtonLoginURL(from: "https://evil.example/https://account.proton.me\n"))
+
+        expectEqual(ProtonPassCLIService.stripTrailingURLPunctuation("https://a.b/x?y=(1)"), "https://a.b/x?y=(1)")
+        expectEqual(ProtonPassCLIService.stripTrailingURLPunctuation("https://a.b/x?y=1)"), "https://a.b/x?y=1")
+        expectEqual(ProtonPassCLIService.stripTrailingURLPunctuation("https://a.b/x]."), "https://a.b/x")
+        expectEqual(ProtonPassCLIService.stripTrailingURLPunctuation("https://a.b/x?y="), "https://a.b/x?y=")
+    }
+
+    func testDecodeUTF8ChunkKeepsSplitCharacters() {
+        // 1-, 2-, 3- and 4-byte characters fed one byte at a time.
+        let text = "a\u{E9}\u{20AC}\u{1F600}z"
+        var pending = Data()
+        var output = ""
+        for byte in Array(text.utf8) {
+            output += ProtonPassCLIService.decodeUTF8Chunk(pending: &pending, appending: Data([byte]), flush: false)
+        }
+        output += ProtonPassCLIService.decodeUTF8Chunk(pending: &pending, appending: Data(), flush: true)
+        expectEqual(output, text, "no character may be dropped when split across reads")
+        expectTrue(pending.isEmpty)
+
+        // An incomplete trailing sequence is held back, then flushed lossily.
+        var held = Data()
+        let first = ProtonPassCLIService.decodeUTF8Chunk(pending: &held, appending: Data([0x61, 0xE2, 0x82]), flush: false)
+        expectEqual(first, "a")
+        expectEqual(held.count, 2)
+        let completed = ProtonPassCLIService.decodeUTF8Chunk(pending: &held, appending: Data([0xAC]), flush: false)
+        expectEqual(completed, "\u{20AC}")
+
+        var truncated = Data([0xE2, 0x82])
+        let flushed = ProtonPassCLIService.decodeUTF8Chunk(pending: &truncated, appending: Data(), flush: true)
+        expectContains(flushed, "\u{FFFD}")
+        expectTrue(truncated.isEmpty)
+
+        // Invalid bytes in the middle do not stall the stream: once enough data follows, everything is decoded.
+        var invalid = Data()
+        let head = ProtonPassCLIService.decodeUTF8Chunk(pending: &invalid, appending: Data([0x61, 0xFF, 0x62]), flush: false)
+        expectEqual(head, "a", "the valid prefix is delivered immediately")
+        let rest = ProtonPassCLIService.decodeUTF8Chunk(pending: &invalid, appending: Data("cdef".utf8), flush: false)
+        expectContains(rest, "\u{FFFD}")
+        expectEqual(rest.last, "f")
+        expectTrue(invalid.isEmpty, "nothing stays buffered once the bytes are known to be invalid")
+    }
+
+    func testAmexCardFormatting() throws {
+        func card(_ number: String) -> ProtonPassCopyField {
+            ProtonPassCopyField(id: "cardNumber", label: "N", value: number, kind: .cardNumber, shortcutIndex: nil)
+        }
+        expectEqual(card("378282246310005").formattedCardNumber, "3782 822463 10005", "15-digit Amex is 4-6-5")
+        expectEqual(card("371449635398431").formattedCardNumber, "3714 496353 98431")
+        expectEqual(card("343434343434343").formattedCardNumber, "3434 343434 34343")
+        expectEqual(card("3782 8224 6310 005").formattedCardNumber, "3782 822463 10005", "any input spacing is regrouped")
+        expectEqual(card("4111111111111111").formattedCardNumber, "4111 1111 1111 1111", "16-digit cards stay 4-4-4-4")
+        expectEqual(card("5555 5555 5555 4444").formattedCardNumber, "5555 5555 5555 4444")
+        expectEqual(card("411111111111111").formattedCardNumber, "4111 1111 1111 111", "15 digits without a 34/37 prefix stay 4-4-4-3")
+
+        expectEqual(card("378282246310005").maskedCardNumber, "•••• •••••• •0005")
+        expectEqual(card("4111111111111111").maskedCardNumber, "•••• •••• •••• 1111")
+
+        // Through the parser.
+        var payload = creditCardPayload
+        payload["number"] = "378282246310005"
+        let (_, detail) = try parseOne(makeItemJSON(id: "amex", title: "Amex", payloadKey: "CreditCard", payload: payload))
+        expectEqual(field(detail, "cardNumber")?.formattedCardNumber, "3782 822463 10005")
+    }
+
+    func testSearchBlobNeverContainsNoteBodiesOrFreeTextValues() throws {
+        let marker = "zzsecretnotebody"
+
+        let note = "Dear diary " + marker
+        let (noteItem, noteDetail) = try parseOne(makeItemJSON(id: "n1", title: "Diary", payloadKey: "Note", payload: nil, note: note))
+        expectNotContains(noteItem.searchBlob, marker, "secure note bodies are never indexed")
+        expectNotContains(noteItem.searchBlob, "dear diary")
+        expectNil(noteItem.summary, "no snippet of a secure note is surfaced")
+        expectEqual(noteItem.primarySubtitle, "Personal", "subtitle falls back to the vault name")
+        expectEqual(noteDetail.note, note, "the body stays available in the lazily loaded detail")
+        expectEqual(rank([noteItem], query: marker).count, 0)
+        expectEqual(rank([noteItem], query: "diary").map(\.title), ["Diary"], "the title is still searchable")
+
+        let (loginItem, _) = try parseOne(makeItemJSON(
+            id: "l1",
+            title: "Forum",
+            payloadKey: "Login",
+            payload: ["username": "Dave", "password": "pw-secret-1"],
+            note: "private " + marker,
+            extraFields: [
+                ["name": "Question", "content": ["Text": "first pet fluffy"]],
+                ["name": "Answer", "content": ["Hidden": "hiddenanswer"]],
+            ]
+        ))
+        let blob = loginItem.searchBlob
+        for needle in [marker, "fluffy", "hiddenanswer", "pw-secret-1"] {
+            expectNotContains(blob, needle, "\(needle) must not be indexed")
+        }
+        for needle in ["forum", "dave", "question", "answer"] {
+            expectContains(blob, needle, "metadata and field names are indexed")
+        }
+        expectTrue(loginItem.hasNote)
+    }
+
+    func testPrecomputedSearchFieldsAndMatching() {
+        let item = makeItem(
+            "GitHub Login",
+            username: "OctoCat",
+            email: "Octo@Example.com",
+            urls: ["https://www.GitHub.com/login", "gist.github.com", "https://github.com"],
+            summary: "Work Account"
+        )
+        expectEqual(item.searchTitle, "github login")
+        expectEqual(item.searchTitleWords, ["github", "login"])
+        expectEqual(item.searchTitleCompact, "githublogin")
+        expectEqual(item.searchHosts, ["github.com", "gist.github.com"], "lowercased, www stripped, de-duplicated")
+        expectEqual(item.searchPrimaryHost, "github.com")
+        expectEqual(item.searchDomainLabels, ["github", "github"])
+        expectEqual(item.searchSubtitleFields, ["octocat", "octo@example.com", "work account", "github.com", "gist.github.com"])
+
+        expectEqual(rank([item], query: "OCTOCAT").count, 1, "queries are case-insensitive")
+        expectEqual(rank([item], query: "octo@example").count, 1)
+        expectEqual(rank([item], query: "gist.github").count, 1, "host fragments match")
+        expectEqual(rank([item], query: "login github").count, 1, "token order does not matter")
+        expectEqual(rank([item], query: "gitlab").count, 0)
+
+        let noUrls = makeItem("Plain")
+        expectEqual(noUrls.searchHosts, [])
+        expectEqual(noUrls.searchPrimaryHost, "")
+        expectEqual(makeItem("A B").searchTitleCompact, "ab")
+
+        // Same item built twice is equal (precomputed fields are derived deterministically).
+        expectEqual(makeItem("Same", urls: ["https://x.io"]), makeItem("Same", urls: ["https://x.io"]))
+    }
+
+    func testBrowserHostMatchingBoostsLogins() {
+        func boost(_ item: ProtonPassItem, _ host: String?) -> Int {
+            ProtonPassSearchEngine.browserHostBoost(for: item, normalizedHost: ProtonPassSearchEngine.normalizedBrowserHost(host))
+        }
+        let github = makeItem("Code Host", urls: ["https://github.com/login"])
+        let gist = makeItem("Snippets", urls: ["https://gist.github.com"])
+        let mail = makeItem("Mail", urls: ["https://mail.example.org"])
+        let note = makeItem("Github notes", type: .note, urls: ["https://github.com"])
+        let plain = makeItem("Aardvark")
+
+        expectEqual(ProtonPassSearchEngine.normalizedBrowserHost("  WWW.GitHub.com "), "github.com")
+        expectNil(ProtonPassSearchEngine.normalizedBrowserHost("   "))
+        expectNil(ProtonPassSearchEngine.normalizedBrowserHost(nil))
+
+        expectEqual(boost(github, "github.com"), 600, "exact host")
+        expectEqual(boost(github, "www.github.com"), 600, "www is ignored")
+        expectEqual(boost(gist, "github.com"), 480, "saved host is a subdomain of the tab host")
+        expectEqual(boost(github, "gist.github.com"), 480, "tab host is a subdomain of the saved host")
+        expectEqual(boost(github, "github.co.uk"), 260, "same registrable label")
+        expectEqual(boost(mail, "github.com"), 0)
+        expectEqual(boost(note, "github.com"), 0, "only logins")
+        expectEqual(boost(plain, "github.com"), 0)
+        expectEqual(boost(github, nil), 0)
+        expectEqual(boost(github, "evilgithub.com"), 0, "a host that merely ends with the saved host is not a match")
+
+        expectTrue(ProtonPassSearchEngine.isBrowserAppName("Safari"))
+        expectTrue(ProtonPassSearchEngine.isBrowserAppName("  Google Chrome "))
+        expectFalse(ProtonPassSearchEngine.isBrowserAppName("Slack"))
+        expectFalse(ProtonPassSearchEngine.isBrowserAppName(nil))
+        expectTrue(ProtonPassSearchEngine.ignoredContextApps.isSuperset(of: ProtonPassSearchEngine.knownBrowserNames))
+
+        // Empty query: logins for the active tab come first, ties fall back to title order.
+        let ranked = ProtonPassSearchEngine.filterAndRank(
+            items: [plain, mail, gist, github],
+            query: "",
+            category: .all,
+            vaultShareId: nil,
+            recentIDs: [],
+            frontmostAppName: "Safari",
+            activeBrowserHost: "github.com"
+        )
+        expectEqual(ranked.map(\.title), ["Code Host", "Snippets", "Aardvark", "Mail"])
+
+        // With a query, the host boost breaks ties between otherwise equal matches.
+        let siteA = makeItem("Alpha Site", urls: ["https://other.example"])
+        let siteB = makeItem("Alpha Zone", urls: ["https://github.com"])
+        let withoutHost = ProtonPassSearchEngine.filterAndRank(
+            items: [siteB, siteA], query: "alpha", category: .all, vaultShareId: nil, recentIDs: [], frontmostAppName: nil
+        )
+        expectEqual(withoutHost.map(\.title), ["Alpha Site", "Alpha Zone"])
+        let withHost = ProtonPassSearchEngine.filterAndRank(
+            items: [siteB, siteA], query: "alpha", category: .all, vaultShareId: nil, recentIDs: [], frontmostAppName: nil,
+            activeBrowserHost: "github.com"
+        )
+        expectEqual(withHost.map(\.title), ["Alpha Zone", "Alpha Site"])
+    }
+
+    func testItemMetadataFlagsAndVaultDetails() throws {
+        let object = makeItemJSON(
+            id: "m1",
+            title: "Meta",
+            payloadKey: "Login",
+            payload: ["username": "u", "passkeys": [["id": "pk1"]]],
+            top: [
+                "pinned": true,
+                "favorite": true,
+                "attachments": [["name": "a.pdf"], ["name": "b.pdf"]],
+            ]
+        )
+        let (item, _) = try parseOne(object)
+        expectTrue(item.pinned)
+        expectTrue(item.isFavorite)
+        expectTrue(item.hasPasskey)
+        expectEqual(item.attachmentCount, 2)
+
+        let plain = try parseOne(makeItemJSON(id: "m2", title: "Plain", payloadKey: "Login", payload: ["username": "u"])).item
+        expectFalse(plain.isFavorite)
+        expectFalse(plain.hasPasskey)
+        expectEqual(plain.attachmentCount, 0)
+
+        // Summary-only list output (no --show-secrets) may carry presence flags.
+        let summary: [String: Any] = ["id": "s1", "share_id": "sh", "title": "Bank", "item_type": "login", "has_totp": true, "has_password": true]
+        let listed = try parseList([summary]).items.first
+        expectEqual(listed?.hasTotp, true)
+        expectEqual(listed?.hasPassword, true)
+
+        let rawVaults: [[String: Any]] = [
+            ["share_id": "s", "name": "Work", "item_count": 3, "update_time": 1_700_000_000],
+            ["share_id": "t", "name": "Home"],
+        ]
+        let vaults = try ProtonPassJSONParser.parseVaults(from: jsonData(rawVaults))
+        expectEqual(vaults.count, 2)
+        expectEqual(vaults[0].itemCount, 3)
+        expectNotNil(vaults[0].lastUpdated)
+        expectEqual(vaults[0].menuLabel, "Work (3)")
+        expectEqual(vaults[1].menuLabel, "Home")
+        expectNil(vaults[1].lastUpdated)
+    }
+
+    // MARK: - Hardening: CLI path, error text, generator
+
+    func testResolveCLIPathRejectsDirectories() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("protonpass-cli-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // A directory is "executable" to isExecutableFile but is not a CLI.
+        let directory = root.appendingPathComponent("pass-cli")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        expectFalse(ProtonPassCLIService.isUsableExecutable(atPath: directory.path), "directories are rejected")
+        expectTrue(ProtonPassCLIService.resolveCLIPath(customPath: directory.path) != directory.path, "a directory is never returned")
+        expectTrue(
+            ProtonPassCLIService.resolveCLIPath(customPath: "\"\(directory.path)\"") != directory.path,
+            "quoted directory paths are rejected too"
+        )
+
+        // A symlink to a directory is rejected as well.
+        let link = root.appendingPathComponent("link-to-dir")
+        try fm.createSymbolicLink(at: link, withDestinationURL: directory)
+        expectFalse(ProtonPassCLIService.isUsableExecutable(atPath: link.path))
+
+        // A regular executable file is accepted.
+        let binary = root.appendingPathComponent("my-pass-cli")
+        fm.createFile(atPath: binary.path, contents: Data("#!/bin/sh\nexit 0\n".utf8), attributes: [.posixPermissions: 0o755])
+        expectTrue(ProtonPassCLIService.isUsableExecutable(atPath: binary.path))
+        expectEqual(ProtonPassCLIService.resolveCLIPath(customPath: binary.path), binary.path)
+
+        // A non-executable file and a missing path are rejected.
+        let plain = root.appendingPathComponent("plain.txt")
+        fm.createFile(atPath: plain.path, contents: Data("x".utf8), attributes: [.posixPermissions: 0o644])
+        expectFalse(ProtonPassCLIService.isUsableExecutable(atPath: plain.path))
+        expectFalse(ProtonPassCLIService.isUsableExecutable(atPath: root.appendingPathComponent("missing").path))
+    }
+
+    func testFailureMessagesNeverIncludeStdout() {
+        let stdout = Data(#"{"password":"hunter2-secret","note":"top secret body"}"#.utf8)
+
+        let withStderr = ProtonPassCLIService.classifyFailure(
+            stderr: Data("Error: something broke\n".utf8), stdout: stdout, exitCode: 1, cliPath: cliPath
+        )
+        expectEqual(withStderr, .commandFailed("Error: something broke"))
+
+        let stdoutOnly = ProtonPassCLIService.classifyFailure(stderr: Data(), stdout: stdout, exitCode: 3, cliPath: cliPath)
+        expectEqual(stdoutOnly, .commandFailed("pass-cli exited with status 3."), "stdout is never shown")
+
+        // Keywords on stdout still select the right category, without echoing stdout.
+        let locked = ProtonPassCLIService.classifyFailure(
+            stderr: Data(), stdout: Data("Error: the session is locked".utf8), exitCode: 1, cliPath: cliPath
+        )
+        expectEqual(errorKind(locked), "sessionLocked")
+
+        // Secrets embedded in stderr are redacted.
+        let leaky = Data(#"failed to parse "password": "hunter2" and token=abc123 and otpauth://totp/x?secret=ABCDEF"#.utf8)
+        let redacted = ProtonPassCLIService.classifyFailure(stderr: leaky, stdout: Data(), exitCode: 1, cliPath: cliPath)
+        if case .commandFailed(let message) = redacted {
+            for needle in ["hunter2", "abc123", "secret=ABCDEF"] {
+                expectNotContains(message, needle, "\(needle) must be redacted")
+            }
+            expectContains(message, "[redacted]")
+            expectContains(message, "failed to parse")
+        } else {
+            fail("expected commandFailed")
+        }
+
+        // Raw JSON on stderr is item data, not a message.
+        let json = ProtonPassCLIService.classifyFailure(stderr: stdout, stdout: Data(), exitCode: 1, cliPath: cliPath)
+        expectEqual(json, .commandFailed("pass-cli returned an unexpected error."))
+
+        expectEqual(ProtonPassCLIService.sanitizeErrorText("   "), "")
+        expectEqual(ProtonPassCLIService.sanitizeErrorText("mapping: ok"), "mapping: ok", "words that merely contain 'pin' are untouched")
+        expectEqual(ProtonPassCLIService.sanitizeErrorText(String(repeating: "y", count: 300)).count, 240)
+    }
+
+    func testUnsupportedSubcommandClassification() {
+        for text in [
+            "error: unrecognized subcommand 'pin'",
+            "error: unexpected argument '--from-template' found",
+            "Unknown command: item favorite",
+            "error: unknown flag --prefix",
+        ] {
+            expectEqual(errorKind(classify(text)), "unsupported", text)
+        }
+        expectEqual(errorKind(classify("Vault not found")), "commandFailed")
+        expectEqual(ProtonPassCLIError.unsupported("old").errorDescription, "old")
+    }
+
+    func testPasswordGeneratorHonorsOptions() throws {
+        var options = ProtonPassGenerator.PasswordOptions()
+        options.length = 24
+        for _ in 0..<40 {
+            let password = try require(ProtonPassGenerator.generatePassword(options))
+            expectEqual(password.count, 24)
+            expectTrue(password.contains { $0.isUppercase }, "uppercase present")
+            expectTrue(password.contains { $0.isLowercase }, "lowercase present")
+            expectTrue(password.contains { $0.isNumber }, "digit present")
+            expectTrue(password.contains { !$0.isLetter && !$0.isNumber }, "symbol present")
+        }
+
+        var lowerOnly = ProtonPassGenerator.PasswordOptions(
+            length: 16, includeUppercase: false, includeLowercase: true, includeDigits: false, includeSymbols: false
+        )
+        let lower = try require(ProtonPassGenerator.generatePassword(lowerOnly))
+        expectEqual(lower.count, 16)
+        expectTrue(lower.allSatisfy { $0.isLowercase && $0.isLetter })
+
+        lowerOnly.includeLowercase = false
+        expectNil(ProtonPassGenerator.generatePassword(lowerOnly), "no character class selected")
+
+        var tooShort = ProtonPassGenerator.PasswordOptions()
+        tooShort.length = 2
+        expectEqual(ProtonPassGenerator.generatePassword(tooShort)?.count, ProtonPassGenerator.passwordLengthRange.lowerBound)
+        var tooLong = ProtonPassGenerator.PasswordOptions()
+        tooLong.length = 500
+        expectEqual(ProtonPassGenerator.generatePassword(tooLong)?.count, 128)
+
+        // Two generations differ (collision probability is negligible).
+        expectTrue(ProtonPassGenerator.generatePassword(options) != ProtonPassGenerator.generatePassword(options))
+
+        expectClose(ProtonPassGenerator.passwordEntropyBits(options), 24 * log2(26.0 + 26.0 + 10.0 + 25.0), accuracy: 0.01)
+    }
+
+    func testPassphraseGenerator() throws {
+        let words = ProtonPassGenerator.wordList
+        expectTrue(words.count >= 128)
+        expectEqual(Set(words).count, words.count, "word list has no duplicates")
+        expectTrue(words.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isLowercase && $0.isLetter } })
+
+        let phrase = try require(ProtonPassGenerator.generatePassphrase(
+            ProtonPassGenerator.PassphraseOptions(wordCount: 5, separator: " ", capitalize: true, appendNumber: false)
+        ))
+        let parts = phrase.split(separator: " ")
+        expectEqual(parts.count, 5)
+        expectTrue(parts.allSatisfy { $0.first?.isUppercase == true })
+        expectTrue(parts.allSatisfy { words.contains($0.lowercased()) })
+
+        let numbered = try require(ProtonPassGenerator.generatePassphrase(
+            ProtonPassGenerator.PassphraseOptions(wordCount: 4, separator: "-", capitalize: false, appendNumber: true)
+        ))
+        let numberedParts = numbered.split(separator: "-")
+        expectEqual(numberedParts.count, 5)
+        expectNotNil(Int(numberedParts.last ?? ""))
+
+        let clamped = ProtonPassGenerator.generatePassphrase(ProtonPassGenerator.PassphraseOptions(wordCount: 99))
+        expectEqual(clamped?.split(separator: "-").count, ProtonPassGenerator.passphraseWordRange.upperBound)
+
+        expectClose(
+            ProtonPassGenerator.passphraseEntropyBits(ProtonPassGenerator.PassphraseOptions(wordCount: 6)),
+            6 * log2(Double(words.count)),
+            accuracy: 0.01
+        )
+
+        expectNil(ProtonPassGenerator.secureRandomIndex(upperBound: 0))
+        expectEqual(ProtonPassGenerator.secureRandomIndex(upperBound: 1), 0)
+        for _ in 0..<200 {
+            let idx = ProtonPassGenerator.secureRandomIndex(upperBound: 7)
+            expectTrue((0..<7).contains(idx ?? -1))
+        }
+    }
+
     // MARK: - Registry
 
     static var allTests: [(name: String, run: (ProtonPassTestSuite) -> () throws -> Void)] {
@@ -1547,7 +1992,7 @@ struct ProtonPassTestSuite {
             ("testParseItemDetailWrapperAndOverrides", ProtonPassTestSuite.testParseItemDetailWrapperAndOverrides),
             ("testParseCreditCardItem", ProtonPassTestSuite.testParseCreditCardItem),
             ("testParseSecureNoteItem", ProtonPassTestSuite.testParseSecureNoteItem),
-            ("testLoginNoteIsSearchableAndConcealed", ProtonPassTestSuite.testLoginNoteIsSearchableAndConcealed),
+            ("testLoginNoteIsConcealedAndNotSearchable", ProtonPassTestSuite.testLoginNoteIsConcealedAndNotSearchable),
             ("testParseIdentityItem", ProtonPassTestSuite.testParseIdentityItem),
             ("testParseWifiItem", ProtonPassTestSuite.testParseWifiItem),
             ("testParseSshKeyItem", ProtonPassTestSuite.testParseSshKeyItem),
@@ -1576,6 +2021,20 @@ struct ProtonPassTestSuite {
             ("testClassifyErrorNotInstalledVsCommandFailed", ProtonPassTestSuite.testClassifyErrorNotInstalledVsCommandFailed),
             ("testClassifyErrorCategories", ProtonPassTestSuite.testClassifyErrorCategories),
             ("testItemHelpers", ProtonPassTestSuite.testItemHelpers),
+            ("testTOTPRejectsHotpAndInvalidPeriod", ProtonPassTestSuite.testTOTPRejectsHotpAndInvalidPeriod),
+            ("testTOTPAlgorithmNormalization", ProtonPassTestSuite.testTOTPAlgorithmNormalization),
+            ("testExtractProtonLoginURLStripsTrailingPunctuation", ProtonPassTestSuite.testExtractProtonLoginURLStripsTrailingPunctuation),
+            ("testDecodeUTF8ChunkKeepsSplitCharacters", ProtonPassTestSuite.testDecodeUTF8ChunkKeepsSplitCharacters),
+            ("testAmexCardFormatting", ProtonPassTestSuite.testAmexCardFormatting),
+            ("testSearchBlobNeverContainsNoteBodiesOrFreeTextValues", ProtonPassTestSuite.testSearchBlobNeverContainsNoteBodiesOrFreeTextValues),
+            ("testPrecomputedSearchFieldsAndMatching", ProtonPassTestSuite.testPrecomputedSearchFieldsAndMatching),
+            ("testBrowserHostMatchingBoostsLogins", ProtonPassTestSuite.testBrowserHostMatchingBoostsLogins),
+            ("testItemMetadataFlagsAndVaultDetails", ProtonPassTestSuite.testItemMetadataFlagsAndVaultDetails),
+            ("testResolveCLIPathRejectsDirectories", ProtonPassTestSuite.testResolveCLIPathRejectsDirectories),
+            ("testFailureMessagesNeverIncludeStdout", ProtonPassTestSuite.testFailureMessagesNeverIncludeStdout),
+            ("testUnsupportedSubcommandClassification", ProtonPassTestSuite.testUnsupportedSubcommandClassification),
+            ("testPasswordGeneratorHonorsOptions", ProtonPassTestSuite.testPasswordGeneratorHonorsOptions),
+            ("testPassphraseGenerator", ProtonPassTestSuite.testPassphraseGenerator),
         ]
     }
 
@@ -1613,7 +2072,7 @@ final class ProtonPassTests: XCTestCase {
     func testParseItemDetailWrapperAndOverrides() { run(ProtonPassTestSuite.testParseItemDetailWrapperAndOverrides) }
     func testParseCreditCardItem() { run(ProtonPassTestSuite.testParseCreditCardItem) }
     func testParseSecureNoteItem() { run(ProtonPassTestSuite.testParseSecureNoteItem) }
-    func testLoginNoteIsSearchableAndConcealed() { run(ProtonPassTestSuite.testLoginNoteIsSearchableAndConcealed) }
+    func testLoginNoteIsConcealedAndNotSearchable() { run(ProtonPassTestSuite.testLoginNoteIsConcealedAndNotSearchable) }
     func testParseIdentityItem() { run(ProtonPassTestSuite.testParseIdentityItem) }
     func testParseWifiItem() { run(ProtonPassTestSuite.testParseWifiItem) }
     func testParseSshKeyItem() { run(ProtonPassTestSuite.testParseSshKeyItem) }
@@ -1642,6 +2101,20 @@ final class ProtonPassTests: XCTestCase {
     func testClassifyErrorNotInstalledVsCommandFailed() { run(ProtonPassTestSuite.testClassifyErrorNotInstalledVsCommandFailed) }
     func testClassifyErrorCategories() { run(ProtonPassTestSuite.testClassifyErrorCategories) }
     func testItemHelpers() { run(ProtonPassTestSuite.testItemHelpers) }
+    func testTOTPRejectsHotpAndInvalidPeriod() { run(ProtonPassTestSuite.testTOTPRejectsHotpAndInvalidPeriod) }
+    func testTOTPAlgorithmNormalization() { run(ProtonPassTestSuite.testTOTPAlgorithmNormalization) }
+    func testExtractProtonLoginURLStripsTrailingPunctuation() { run(ProtonPassTestSuite.testExtractProtonLoginURLStripsTrailingPunctuation) }
+    func testDecodeUTF8ChunkKeepsSplitCharacters() { run(ProtonPassTestSuite.testDecodeUTF8ChunkKeepsSplitCharacters) }
+    func testAmexCardFormatting() { run(ProtonPassTestSuite.testAmexCardFormatting) }
+    func testSearchBlobNeverContainsNoteBodiesOrFreeTextValues() { run(ProtonPassTestSuite.testSearchBlobNeverContainsNoteBodiesOrFreeTextValues) }
+    func testPrecomputedSearchFieldsAndMatching() { run(ProtonPassTestSuite.testPrecomputedSearchFieldsAndMatching) }
+    func testBrowserHostMatchingBoostsLogins() { run(ProtonPassTestSuite.testBrowserHostMatchingBoostsLogins) }
+    func testItemMetadataFlagsAndVaultDetails() { run(ProtonPassTestSuite.testItemMetadataFlagsAndVaultDetails) }
+    func testResolveCLIPathRejectsDirectories() { run(ProtonPassTestSuite.testResolveCLIPathRejectsDirectories) }
+    func testFailureMessagesNeverIncludeStdout() { run(ProtonPassTestSuite.testFailureMessagesNeverIncludeStdout) }
+    func testUnsupportedSubcommandClassification() { run(ProtonPassTestSuite.testUnsupportedSubcommandClassification) }
+    func testPasswordGeneratorHonorsOptions() { run(ProtonPassTestSuite.testPasswordGeneratorHonorsOptions) }
+    func testPassphraseGenerator() { run(ProtonPassTestSuite.testPassphraseGenerator) }
 }
 #endif
 

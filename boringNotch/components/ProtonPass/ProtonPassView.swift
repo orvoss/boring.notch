@@ -17,6 +17,33 @@ struct ProtonPassView: View {
     @State private var copiedInstallCommand: Bool = false
     @State private var unlockCode: String = ""
     @State private var keyMonitor: Any?
+    @State private var rightMode: RightPaneMode = .detail
+    @State private var pendingConfirmation: PendingConfirmation?
+
+    /// What the right-hand pane currently shows.
+    private enum RightPaneMode: Equatable {
+        case detail
+        case generator
+        case form(ProtonPassFormMode)
+    }
+
+    private enum PendingConfirmation: Equatable {
+        case trash(ProtonPassItem)
+        case delete(ProtonPassItem)
+
+        var item: ProtonPassItem {
+            switch self {
+            case .trash(let item), .delete(let item): return item
+            }
+        }
+
+        var question: String {
+            switch self {
+            case .trash(let item): return "Move “\(item.title)” to trash?"
+            case .delete(let item): return "Permanently delete “\(item.title)”?"
+            }
+        }
+    }
 
     var body: some View {
         Group {
@@ -64,6 +91,7 @@ struct ProtonPassView: View {
         }
         .onDisappear {
             removeKeyMonitor()
+            manager.handleTabHidden()
             vm.isSearchFieldActive = false
             ProtonPassWindowFocus.disableKeyFocusIfAppropriate(
                 for: hostWindow,
@@ -71,11 +99,23 @@ struct ProtonPassView: View {
                 isOpen: vm.notchState == .open
             )
         }
-        .onReceive(NotificationCenter.default.publisher(for: .protonPassDidCopy)) { _ in
-            // Immediately return keyboard focus to the user's browser/app so Cmd+V works,
-            // while the notch remains open for the 60s keep-open countdown.
+        .onReceive(NotificationCenter.default.publisher(for: .protonPassDidCopy)) { note in
             vm.isSearchFieldActive = false
+            let viaShortcut = (note.userInfo?["viaShortcut"] as? Bool) ?? false
+            if viaShortcut {
+                // Keyboard flow (⌘1–⌘4): stay key so the next shortcut keeps working. The notch stays open
+                // for the keep-open countdown; clicking the target app hands focus over for pasting.
+                return
+            }
+            // Mouse / Return flow: immediately return keyboard focus to the user's browser/app so Cmd+V works,
+            // while the notch remains open for the keep-open countdown.
             ProtonPassWindowFocus.disableKeyFocusKeepOpen(for: hostWindow)
+        }
+        .onChange(of: manager.actionStatus) { _, status in
+            // Close the create / edit form once its action succeeded.
+            if status?.kind == .success, case .form = rightMode {
+                rightMode = .detail
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .protonPassFocusSearch)) { _ in
             if vm.notchState == .open && coordinator.currentView == .protonPass {
@@ -108,9 +148,180 @@ struct ProtonPassView: View {
                 .frame(width: 1)
                 .padding(.vertical, 2)
 
-            rightDetailPane
+            rightContentPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    @ViewBuilder
+    private var rightContentPane: some View {
+        switch rightMode {
+        case .detail:
+            rightDetailPane
+        case .generator:
+            ProtonPassGeneratorView(
+                onCopy: { manager.copyGeneratedSecret($0) },
+                onVisibilityChange: { manager.setGeneratedSecretVisible($0) },
+                onClose: { rightMode = .detail }
+            )
+        case .form(let mode):
+            ProtonPassItemFormView(
+                mode: mode,
+                vaults: manager.writableVaults,
+                defaultShareId: manager.defaultWriteShareId,
+                status: manager.actionStatus,
+                onSubmit: { submitForm(mode, $0) },
+                onCancel: {
+                    vm.isSearchFieldActive = false
+                    rightMode = .detail
+                },
+                onFocusChange: { focused in vm.isSearchFieldActive = focused },
+                onDismissStatus: { manager.dismissActionStatus() }
+            )
+            .id(mode)
+        }
+    }
+
+    private func submitForm(_ mode: ProtonPassFormMode, _ values: ProtonPassFormValues) {
+        switch mode {
+        case .newLogin:
+            manager.createLogin(
+                shareId: values.shareId,
+                title: values.title,
+                username: values.username,
+                email: values.email,
+                password: values.password,
+                url: values.url
+            )
+        case .newNote:
+            manager.createNote(shareId: values.shareId, title: values.title, note: values.note)
+        case .newAlias:
+            manager.createAlias(shareId: values.shareId, prefix: values.aliasPrefix, title: values.title)
+        case .edit(let item):
+            manager.updateItem(item, title: values.title, username: values.username, email: values.email)
+        }
+    }
+
+    private func openForm(_ mode: ProtonPassFormMode) {
+        manager.dismissActionStatus()
+        pendingConfirmation = nil
+        rightMode = .form(mode)
+    }
+
+    // MARK: - Toolbar (generator, new item, lock, refresh)
+
+    private var toolbarButtons: some View {
+        HStack(spacing: 5) {
+            Menu {
+                Button("New Login") { openForm(.newLogin) }
+                Button("New Note") { openForm(.newNote) }
+                Button("New Hide-My-Email Alias") { openForm(.newAlias) }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 22, height: 22)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(manager.writableVaults.isEmpty)
+            .help("Create a login, note or alias")
+
+            ProtonPassHeaderIconButton(
+                systemName: "wand.and.stars",
+                help: "Password generator",
+                tint: rightMode == .generator ? ProtonPassPalette.violetBright : .white.opacity(0.6)
+            ) {
+                pendingConfirmation = nil
+                rightMode = rightMode == .generator ? .detail : .generator
+            }
+
+            ProtonPassHeaderIconButton(systemName: "lock.fill", help: "Lock Proton Pass") {
+                rightMode = .detail
+                manager.lockSession()
+            }
+
+            Button {
+                manager.refresh(force: true)
+            } label: {
+                ProtonPassRefreshIcon(isSpinning: manager.isLoading)
+                    .frame(width: 22, height: 22)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5)
+                            .fill(Color.white.opacity(0.06))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Refresh vaults (⌘R)")
+        }
+    }
+
+    private func itemActionsMenu(for item: ProtonPassItem) -> some View {
+        Menu {
+            Button(item.pinned ? "Unpin" : "Pin") {
+                manager.setPinned(item, pinned: !item.pinned)
+            }
+            Button(item.isFavorite ? "Remove from Favorites" : "Add to Favorites") {
+                manager.setFavorite(item, favorite: !item.isFavorite)
+            }
+            Button("Edit…") {
+                openForm(.edit(item))
+            }
+            Divider()
+            Button("Move to Trash") {
+                pendingConfirmation = .trash(item)
+            }
+            Button("Delete Permanently…") {
+                pendingConfirmation = .delete(item)
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(.white.opacity(0.6))
+                .frame(width: 22, height: 22)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Item actions")
+    }
+
+    private func confirmationBar(_ pending: PendingConfirmation) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(ProtonPassPalette.amber)
+            Text(pending.question)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white.opacity(0.9))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            Button("CANCEL") { pendingConfirmation = nil }
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .buttonStyle(.plain)
+                .foregroundStyle(.white.opacity(0.75))
+            Button("CONFIRM") {
+                switch pending {
+                case .trash(let item): manager.trashItem(item)
+                case .delete(let item): manager.deleteItem(item)
+                }
+                pendingConfirmation = nil
+            }
+            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .buttonStyle(.plain)
+            .foregroundStyle(ProtonPassPalette.coral)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(ProtonPassPalette.amber.opacity(0.1))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(ProtonPassPalette.amber.opacity(0.35), lineWidth: 1))
+        )
     }
 
     // MARK: - Left Pane (Search + Category Filter + List)
@@ -199,6 +410,8 @@ struct ProtonPassView: View {
 
             // Results list
             let results = manager.filteredItems
+            // Resolve the selection once; the row builder only compares ids (O(1) per row).
+            let selectedID = manager.selectedItemId ?? results.first?.id
             if results.isEmpty {
                 VStack(spacing: 4) {
                     Spacer()
@@ -216,7 +429,7 @@ struct ProtonPassView: View {
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 3) {
                             ForEach(results) { item in
-                                itemRow(item: item, isSelected: manager.selectedItem?.id == item.id)
+                                itemRow(item: item, isSelected: item.id == selectedID)
                                     .id(item.id)
                             }
                         }
@@ -232,6 +445,14 @@ struct ProtonPassView: View {
                 }
             }
         }
+    }
+
+    private func vaultMenuTitle(_ vault: ProtonPassVault) -> String {
+        var title = vault.menuLabel
+        if let updated = vault.lastUpdated {
+            title += " · " + updated.formatted(.relative(presentation: .named))
+        }
+        return title
     }
 
     private var selectedVaultName: String? {
@@ -259,9 +480,9 @@ struct ProtonPassView: View {
                     manager.selectedVaultShareId = vault.shareId
                 } label: {
                     if manager.selectedVaultShareId == vault.shareId {
-                        Label(vault.name, systemImage: "checkmark")
+                        Label(vaultMenuTitle(vault), systemImage: "checkmark")
                     } else {
-                        Text(vault.name)
+                        Text(vaultMenuTitle(vault))
                     }
                 }
             }
@@ -393,6 +614,18 @@ struct ProtonPassView: View {
 
                         Spacer(minLength: 2)
 
+                        if item.pinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 7.5, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.4))
+                        }
+
+                        if item.sharedWithMe {
+                            Image(systemName: "person.2.fill")
+                                .font(.system(size: 7.5, weight: .bold))
+                                .foregroundStyle(ProtonPassPalette.emerald.opacity(0.7))
+                        }
+
                         if item.hasTotp {
                             Text("2FA")
                                 .font(.system(size: 8, weight: .bold, design: .monospaced))
@@ -463,6 +696,8 @@ struct ProtonPassView: View {
                                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(item.type.accentColor.opacity(0.85))
                         }
+
+                        ProtonPassMetaBadges(item: item)
                     }
 
                     Spacer(minLength: 4)
@@ -474,18 +709,17 @@ struct ProtonPassView: View {
                         .transition(.scale(scale: 0.85).combined(with: .opacity))
                     }
 
-                    Button {
-                        manager.refresh(force: true)
-                    } label: {
-                        ProtonPassRefreshIcon(isSpinning: manager.isLoading)
-                            .frame(width: 22, height: 22)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(Color.white.opacity(0.06))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Refresh vaults (⌘R)")
+                    itemActionsMenu(for: item)
+
+                    toolbarButtons
+                }
+
+                if let pending = pendingConfirmation, pending.item.id == item.id {
+                    confirmationBar(pending)
+                }
+
+                if let status = manager.actionStatus {
+                    ProtonPassActionBanner(status: status) { manager.dismissActionStatus() }
                 }
 
                 // Credential copy boxes
@@ -519,6 +753,7 @@ struct ProtonPassView: View {
                                             openURL(rawURL)
                                         } : nil
                                     )
+                                    .id("\(item.id)::\(field.id)")
                                 }
                             }
                             .padding(.bottom, 2)
@@ -557,14 +792,10 @@ struct ProtonPassView: View {
             VStack(spacing: 8) {
                 HStack {
                     Spacer()
-                    Button {
-                        manager.refresh(force: true)
-                    } label: {
-                        ProtonPassRefreshIcon(isSpinning: manager.isLoading)
-                            .frame(width: 22, height: 22)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
-                    }
-                    .buttonStyle(.plain)
+                    toolbarButtons
+                }
+                if let status = manager.actionStatus {
+                    ProtonPassActionBanner(status: status) { manager.dismissActionStatus() }
                 }
                 Spacer()
                 Image(systemName: "key.fill")
@@ -789,10 +1020,14 @@ struct ProtonPassView: View {
             HStack(spacing: 10) {
                 protonIconBadge
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("PROTON PASS SESSION LOCKED")
+                    Text(manager.isAppLocked ? "PROTON PASS LOCKED" : "PROTON PASS SESSION LOCKED")
                         .font(.system(size: 11.5, weight: .bold, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.94))
-                    Text("Enter your pass-cli lock code to unlock, or run 'pass-cli session unlock'.")
+                    Text(
+                        manager.isAppLocked
+                            ? "Unlock to load your vaults again. Cached secrets were wiped from memory."
+                            : "Enter your pass-cli lock code to unlock, or run 'pass-cli session unlock'."
+                    )
                         .font(.system(size: 10.5))
                         .foregroundStyle(.white.opacity(0.55))
                 }
@@ -852,9 +1087,25 @@ struct ProtonPassView: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(ProtonPassPalette.violet))
                 .disabled(unlockCode.isEmpty || manager.isLoading)
 
+                if manager.isBiometricUnlockAvailable {
+                    Button {
+                        manager.unlockWithBiometrics()
+                    } label: {
+                        Image(systemName: "touchid")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.1)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Unlock with Touch ID")
+                    .disabled(manager.isLoading)
+                }
+
                 // For when the session was unlocked in Terminal instead.
                 Button("RETRY") {
-                    manager.refresh(force: true)
+                    manager.unlockWithBiometrics()
                 }
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .buttonStyle(.plain)
@@ -955,7 +1206,13 @@ struct ProtonPassView: View {
     }
 
     private func handleEscape() {
-        if !manager.searchQuery.isEmpty {
+        if rightMode != .detail {
+            vm.isSearchFieldActive = false
+            rightMode = .detail
+            focusTrigger += 1
+        } else if pendingConfirmation != nil {
+            pendingConfirmation = nil
+        } else if !manager.searchQuery.isEmpty {
             manager.searchQuery = ""
         } else {
             vm.isSearchFieldActive = false

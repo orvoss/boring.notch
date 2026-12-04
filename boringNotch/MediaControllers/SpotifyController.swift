@@ -10,10 +10,6 @@ import Combine
 import SwiftUI
 
 class SpotifyController: MediaControllerProtocol {
-    func setFavorite(_ favorite: Bool) async {
-        //Placeholder
-    }
-    
     // MARK: - Properties
     @Published private var playbackState: PlaybackState = PlaybackState(
         bundleIdentifier: "com.spotify.client"
@@ -27,7 +23,11 @@ class SpotifyController: MediaControllerProtocol {
         return true
     }
 
+    // Spotify's AppleScript dictionary has no way to like/unlike a track, so favorites are unsupported.
     var supportsFavorite: Bool { false }
+
+    /// Required by `MediaControllerProtocol`; intentionally a no-op because `supportsFavorite` is `false`.
+    func setFavorite(_ favorite: Bool) async {}
 
     private var notificationTask: Task<Void, Never>?
     

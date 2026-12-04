@@ -68,6 +68,9 @@ jobs:
             DEVELOPMENT_TEAM="" \
             build
 
+      - name: Run Proton Pass Tests
+        run: bash scripts/run-proton-pass-tests.sh
+
       - name: Package App and Release Manifest
         run: |
           ls -la build/DerivedData/Build/Products/Release/

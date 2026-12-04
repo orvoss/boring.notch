@@ -6,6 +6,21 @@
 import Defaults
 import SwiftUI
 
+// MARK: - AI Usage Defaults Keys (Workstream B)
+
+extension Defaults.Keys {
+    /// Allow the local `codexbar` CLI to be auto-detected and spawned. Turn off to rely on CLIProxy only.
+    static let enableLocalCodexBar = Key<Bool>("enableLocalCodexBar", default: true)
+    /// Include non-Gemini Antigravity quota groups (default: Gemini 5H + weekly only).
+    static let aiUsageAntigravityAllModels = Key<Bool>("aiUsageAntigravityAllModels", default: false)
+    /// Per-account hide list (`AIProviderUsage.id` values).
+    static let aiUsageHiddenProviderIDs = Key<[String]>("aiUsageHiddenProviderIDs", default: [])
+    /// Per-account custom order (`AIProviderUsage.id` values, first = top).
+    static let aiUsageProviderOrder = Key<[String]>("aiUsageProviderOrder", default: [])
+    /// Per-account alert threshold in percent used. Missing = 80 (default), 0 = alerts off.
+    static let aiUsageAlertThresholds = Key<[String: Double]>("aiUsageAlertThresholds", default: [:])
+}
+
 enum AIUsageClosedNotchStyle: String, CaseIterable, Defaults.Serializable, Sendable {
     case wings = "wings"
     case bar = "bar"
@@ -37,7 +52,7 @@ enum AIProviderKind: Hashable, Equatable, Sendable {
             self = .claude
         case "codex", "openai", "chatgpt":
             self = .codex
-        case "gemini", "google", "google-gemini":
+        case "gemini", "google", "google-gemini", "gemini-cli", "gemini_cli", "geminicli":
             self = .gemini
         case "antigravity", "google-antigravity", "agy":
             self = .antigravity
@@ -259,6 +274,10 @@ struct AIProviderUsage: Identifiable, Equatable, Sendable {
     let accountEmail: String?
     let errorMessage: String?
     let source: String?
+    /// Short status line for accounts with no quota windows (e.g. "Account active").
+    let statusNote: String?
+    /// True when this item is the last known good value re-shown after a failed refresh.
+    let isStale: Bool
 
     init(
         id: String,
@@ -270,8 +289,12 @@ struct AIProviderUsage: Identifiable, Equatable, Sendable {
         planLabel: String?,
         accountEmail: String?,
         errorMessage: String?,
-        source: String? = nil
+        source: String? = nil,
+        statusNote: String? = nil,
+        isStale: Bool = false
     ) {
+        self.statusNote = statusNote
+        self.isStale = isStale
         self.id = id
         self.kind = kind
         self.primary = primary
@@ -305,16 +328,52 @@ struct AIProviderUsage: Identifiable, Equatable, Sendable {
     }
 
     var criticalWindow: AIUsageWindow? {
+        let base: AIUsageWindow?
         if let primary, let secondary {
             if primary.windowMinutes == secondary.windowMinutes {
-                return secondary.clampedUsedPercent > primary.clampedUsedPercent ? secondary : primary
+                base = secondary.clampedUsedPercent > primary.clampedUsedPercent ? secondary : primary
+            } else if secondary.clampedUsedPercent >= 80 && secondary.clampedUsedPercent > primary.clampedUsedPercent {
+                base = secondary
+            } else {
+                base = primary
             }
-            if secondary.clampedUsedPercent >= 80 && secondary.clampedUsedPercent > primary.clampedUsedPercent {
-                return secondary
-            }
-            return primary
+        } else {
+            base = primary ?? secondary
         }
-        return primary ?? secondary
+        // A nearly exhausted third window (e.g. a per-model weekly cap) is critical too.
+        if let tertiary, tertiary.clampedUsedPercent >= 80,
+           tertiary.clampedUsedPercent > (base?.clampedUsedPercent ?? 0) {
+            return tertiary
+        }
+        return base ?? tertiary
+    }
+
+    /// Highest used percent across all windows (used for alert thresholds).
+    var maxUsedPercent: Double {
+        [primary, secondary, tertiary].compactMap { $0?.clampedUsedPercent }.max() ?? 0
+    }
+
+    /// True when the item carries real quota/cost data (as opposed to an error or a bare status row).
+    var hasUsageData: Bool {
+        errorMessage == nil && (primary != nil || secondary != nil || tertiary != nil || cost != nil)
+    }
+
+    /// Copy of this item flagged as last-known-good (stale) data.
+    func markingStale() -> AIProviderUsage {
+        AIProviderUsage(
+            id: id, kind: kind, primary: primary, secondary: secondary, tertiary: tertiary,
+            cost: cost, planLabel: planLabel, accountEmail: accountEmail, errorMessage: errorMessage,
+            source: source, statusNote: statusNote, isStale: true
+        )
+    }
+
+    /// Copy of this item with a different id (used to guarantee unique ids).
+    func withID(_ newID: String) -> AIProviderUsage {
+        AIProviderUsage(
+            id: newID, kind: kind, primary: primary, secondary: secondary, tertiary: tertiary,
+            cost: cost, planLabel: planLabel, accountEmail: accountEmail, errorMessage: errorMessage,
+            source: source, statusNote: statusNote, isStale: isStale
+        )
     }
 
     var criticalUsedPercent: Double {

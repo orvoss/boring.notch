@@ -62,48 +62,9 @@ struct ShelfItem: Identifiable, Codable, Equatable, Sendable {
     var displayName: String {
         switch kind {
         case .file(let bookmarkData):
-            let bookmark = Bookmark(data: bookmarkData)
-            guard let resolvedURL = bookmark.resolveURL() else { return "" }
-            
-            // Check for stored data files (text blocks, weblocs, etc.) to provide friendly names
-            if resolvedURL.pathExtension.lowercased() == "json" && resolvedURL.path.contains("TextBlocks") {
-                do {
-                    let data = try Data(contentsOf: resolvedURL)
-                    let decoder = JSONDecoder()
-                    decoder.dateDecodingStrategy = .iso8601
-                    struct TextBlockData: Codable {
-                        let content: String
-                        let title: String?
-                        var displayTitle: String {
-                            if let title = title, !title.isEmpty {
-                                return title
-                            }
-                            let firstLine = content.components(separatedBy: .newlines).first ?? content
-                            if firstLine.count > 50 {
-                                return String(firstLine.prefix(47)) + "..."
-                            }
-                            return firstLine
-                        }
-                    }
-                    if let textData = try? decoder.decode(TextBlockData.self, from: data) {
-                        return textData.displayTitle
-                    }
-                } catch {
-                    // Fall through to default naming
-                }
-            } else if resolvedURL.pathExtension.lowercased() == "webloc" && resolvedURL.path.contains("WebLocs") {
-                do {
-                    let data = try Data(contentsOf: resolvedURL)
-                    if let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-                       let urlString = plist["URL"] as? String {
-                        let title = plist["Title"] as? String
-                        return title ?? urlString
-                    }
-                } catch {
-                    // Fall through to default naming
-                }
-            }
-            return (try? resolvedURL.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? resolvedURL.lastPathComponent
+            // Resolving bookmarks and reading files is expensive and this is read from view bodies,
+            // so the result is cached per bookmark (see `ShelfBookmarkResolutionCache`).
+            return ShelfBookmarkResolutionCache.shared.displayName(forBookmark: bookmarkData)
         case .text(let string):
             return string.trimmingCharacters(in: .whitespacesAndNewlines)
         case .link(let url):
@@ -142,7 +103,7 @@ struct ShelfItem: Identifiable, Codable, Equatable, Sendable {
 
     func cleanupStoredData() {
         guard case let .file(bookmark) = kind,
-              let context = resolvedContext(for: bookmark) else { return }
+              let context = resolvedContext(for: bookmark, bypassCache: true) else { return }
         
         let url = context.url
         
@@ -218,11 +179,115 @@ private extension ShelfItemKind {
 }
 
 private extension ShelfItem {
-    func resolvedContext(for bookmarkData: Data) -> (url: URL, bookmark: Data)? {
-        let bookmark = Bookmark(data: bookmarkData)
-        if let url = bookmark.resolveURL() {
-            return (url, bookmark.refreshedData ?? bookmarkData)
+    func resolvedContext(for bookmarkData: Data, bypassCache: Bool = false) -> (url: URL, bookmark: Data)? {
+        let result = bypassCache
+            ? Bookmark(data: bookmarkData).resolve()
+            : ShelfBookmarkResolutionCache.shared.resolve(bookmarkData)
+        if let url = result.url {
+            return (url, result.refreshedData ?? bookmarkData)
         }
         return nil
+    }
+}
+
+// MARK: - Bookmark resolution cache
+
+/// Caches security-scoped bookmark resolution (and the file-derived display name) so that
+/// SwiftUI body evaluations don't resolve bookmarks and hit the filesystem on every render.
+///
+/// Entries are keyed by the bookmark data itself, so updating an item's bookmark naturally
+/// invalidates its entry. A short time-to-live picks up files that were moved or edited.
+@MainActor
+final class ShelfBookmarkResolutionCache {
+    static let shared = ShelfBookmarkResolutionCache()
+
+    private struct Entry {
+        let url: URL?
+        let refreshedData: Data?
+        let resolvedAt: Date
+        var displayName: String?
+    }
+
+    private var entries: [Data: Entry] = [:]
+    private let timeToLive: TimeInterval = 10
+    private let maxEntries = 256
+
+    private init() {}
+
+    func resolve(_ bookmarkData: Data) -> (url: URL?, refreshedData: Data?) {
+        let entry = freshEntry(for: bookmarkData)
+        return (entry.url, entry.refreshedData)
+    }
+
+    func displayName(forBookmark bookmarkData: Data) -> String {
+        let entry = freshEntry(for: bookmarkData)
+        if let name = entry.displayName { return name }
+        let name = Self.computeDisplayName(for: entry.url)
+        entries[bookmarkData]?.displayName = name
+        return name
+    }
+
+    func invalidate(bookmark bookmarkData: Data) {
+        entries[bookmarkData] = nil
+    }
+
+    func invalidateAll() {
+        entries.removeAll()
+    }
+
+    private func freshEntry(for bookmarkData: Data) -> Entry {
+        let now = Date()
+        if let existing = entries[bookmarkData], now.timeIntervalSince(existing.resolvedAt) < timeToLive {
+            return existing
+        }
+        let result = Bookmark(data: bookmarkData).resolve()
+        if entries.count >= maxEntries { entries.removeAll() }
+        let entry = Entry(url: result.url, refreshedData: result.refreshedData, resolvedAt: now, displayName: nil)
+        entries[bookmarkData] = entry
+        return entry
+    }
+
+    private static func computeDisplayName(for resolvedURL: URL?) -> String {
+        guard let resolvedURL else { return "" }
+
+        // Check for stored data files (text blocks, weblocs, etc.) to provide friendly names
+        if resolvedURL.pathExtension.lowercased() == "json" && resolvedURL.path.contains("TextBlocks") {
+            do {
+                let data = try Data(contentsOf: resolvedURL)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                struct TextBlockData: Codable {
+                    let content: String
+                    let title: String?
+                    var displayTitle: String {
+                        if let title = title, !title.isEmpty {
+                            return title
+                        }
+                        let firstLine = content.components(separatedBy: .newlines).first ?? content
+                        if firstLine.count > 50 {
+                            return String(firstLine.prefix(47)) + "..."
+                        }
+                        return firstLine
+                    }
+                }
+                if let textData = try? decoder.decode(TextBlockData.self, from: data) {
+                    return textData.displayTitle
+                }
+            } catch {
+                // Fall through to default naming
+            }
+        } else if resolvedURL.pathExtension.lowercased() == "webloc" && resolvedURL.path.contains("WebLocs") {
+            do {
+                let data = try Data(contentsOf: resolvedURL)
+                if let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                   let urlString = plist["URL"] as? String {
+                    let title = plist["Title"] as? String
+                    return title ?? urlString
+                }
+            } catch {
+                // Fall through to default naming
+            }
+        }
+        return (try? resolvedURL.resourceValues(forKeys: [.localizedNameKey]).localizedName) ?? resolvedURL.lastPathComponent
     }
 }

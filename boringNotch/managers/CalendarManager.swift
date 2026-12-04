@@ -48,8 +48,10 @@ class CalendarManager: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task {
-                await self?.reloadCalendarAndReminderLists()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.reloadCalendarAndReminderLists()
+                await self.updateEvents()
             }
         }
     }

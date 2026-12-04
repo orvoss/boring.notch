@@ -10,20 +10,29 @@ import SkyLightWindow
 import Defaults
 import Combine
 
+private enum SkyLightSymbols {
+    typealias F_SLSRemoveWindowsFromSpaces = @convention(c) (Int32, CFArray, CFArray) -> Int32
+
+    static let removeWindowsFromSpaces: F_SLSRemoveWindowsFromSpaces? = {
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_NOW) else {
+            return nil
+        }
+        guard let sym = dlsym(handle, "SLSRemoveWindowsFromSpaces") else {
+            dlclose(handle)
+            return nil
+        }
+        return unsafeBitCast(sym, to: F_SLSRemoveWindowsFromSpaces.self)
+    }()
+}
+
 extension SkyLightOperator {
     func undelegateWindow(_ window: NSWindow) {
-        typealias F_SLSRemoveWindowsFromSpaces = @convention(c) (Int32, CFArray, CFArray) -> Int32
-        
-        let handler = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", RTLD_NOW)
-        guard let SLSRemoveWindowsFromSpaces = unsafeBitCast(
-            dlsym(handler, "SLSRemoveWindowsFromSpaces"),
-            to: F_SLSRemoveWindowsFromSpaces?.self
-        ) else {
+        guard let removeFn = SkyLightSymbols.removeWindowsFromSpaces else {
             return
         }
-        
+
         // Remove the window from the SkyLight space
-        _ = SLSRemoveWindowsFromSpaces(
+        _ = removeFn(
             connection,
             [window.windowNumber] as CFArray,
             [space] as CFArray
@@ -83,10 +92,20 @@ class BoringNotchSkyLightWindow: NSPanel {
                 self?.updateSharingType()
             }
             .store(in: &observers)
+
+        // Automatically hide window from screen recording while Proton Pass shows sensitive content
+        ProtonPassManager.shared.notchState.$isSensitiveContentVisible
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.updateSharingType()
+            }
+            .store(in: &observers)
     }
     
     private func updateSharingType() {
-        if Defaults[.hideFromScreenRecording] {
+        let protonPassSensitive = ProtonPassManager.shared.notchState.isSensitiveContentVisible
+        if Defaults[.hideFromScreenRecording] || protonPassSensitive {
             sharingType = .none
         } else {
             sharingType = .readWrite

@@ -9,6 +9,10 @@ struct AIProviderLogoView: View {
     let kind: AIProviderKind
     var size: CGFloat = 14
     var tinted: Bool = true
+    /// Draws a small red alert dot (account is over its alert threshold).
+    var showsAlertDot: Bool = false
+    /// Fades the logo (stale / last-known-good data).
+    var dimmed: Bool = false
 
     private var foreground: Color {
         tinted ? kind.accentColor : .white
@@ -58,6 +62,15 @@ struct AIProviderLogoView: View {
             }
         }
         .frame(width: size, height: size)
+        .opacity(dimmed ? 0.55 : 1)
+        .overlay(alignment: .topTrailing) {
+            if showsAlertDot {
+                Circle()
+                    .fill(Color(red: 0.88, green: 0.42, blue: 0.46)) // Omarchy critical #E06C75
+                    .frame(width: max(3.5, size * 0.32), height: max(3.5, size * 0.32))
+                    .offset(x: size * 0.16, y: -size * 0.16)
+            }
+        }
     }
 }
 

@@ -47,11 +47,14 @@ final class UpstreamUpdateManager: ObservableObject {
 
     var agentMergePrompt: String {
         let countText = aheadBy == 1 ? "1 new upstream commit" : "\(aheadBy) new upstream commits"
-        return "Merge the \(countText) from \(Self.upstreamOwner)/\(Self.upstreamRepo) (\(Self.branch)) into my fork \(Self.forkRepo) (\(Self.branch)), keeping the AI Usage tab and upstream update checker intact, push, and verify the Fork macOS Build passes."
+        return "Merge the \(countText) from \(Self.upstreamOwner)/\(Self.upstreamRepo) (\(Self.branch)) into my fork \(Self.forkRepo) (\(Self.branch)), keeping all of the fork's custom integrations intact (the AI Usage tab / CLIProxy, omnia messaging, Proton Pass, the fork self-updater, and the upstream update checker), push, and verify the Fork macOS Build passes."
     }
 
     private init() {
+        // Defaults.publisher emits the current value immediately; drop it so the
+        // launch-time check below is the only one.
         defaultsCancellable = Defaults.publisher(.enableUpstreamUpdateCheck)
+            .dropFirst()
             .sink { [weak self] change in
                 Task { @MainActor in
                     guard let self else { return }

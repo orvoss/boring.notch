@@ -16,16 +16,12 @@ import SwiftUIIntrospect
 @MainActor
 struct ContentView: View {
     @EnvironmentObject var vm: BoringViewModel
-    @ObservedObject var webcamManager = WebcamManager.shared
 
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     @ObservedObject var musicManager = MusicManager.shared
-    @ObservedObject var batteryModel = BatteryStatusViewModel.shared
-    @ObservedObject var brightnessManager = BrightnessManager.shared
-    @ObservedObject var volumeManager = VolumeManager.shared
-    @ObservedObject var aiUsageManager = AIUsageManager.shared
-    @ObservedObject var omniaManager = OmniaManager.shared
-    @ObservedObject var protonPassManager = ProtonPassManager.shared
+    @ObservedObject var aiUsageState = AIUsageManager.shared.closedNotchState
+    @ObservedObject var omniaState = OmniaManager.shared.closedNotchState
+    @ObservedObject var protonPassState = ProtonPassManager.shared.notchState
     @State private var hoverTask: Task<Void, Never>?
     @State private var isHovering: Bool = false
     @State private var anyDropDebounceTask: Task<Void, Never>?
@@ -39,6 +35,9 @@ struct ContentView: View {
     @Default(.useMusicVisualizer) var useMusicVisualizer
 
     @Default(.showNotHumanFace) var showNotHumanFace
+    @Default(.enableAIUsage) var enableAIUsage
+    @Default(.showAIUsageOnClosedNotch) var showAIUsageOnClosedNotch
+    @Default(.aiUsageClosedNotchStyle) var aiUsageClosedNotchStyle
 
     // Shared interactive spring for movement/resizing to avoid conflicting animations
     private let animationSpring = Animation.interactiveSpring(response: 0.38, dampingFraction: 0.8, blendDuration: 0)
@@ -64,8 +63,8 @@ struct ContentView: View {
     private var isShowingClosedOmniaCall: Bool {
         vm.notchState == .closed
             && !vm.hideOnClosed
-            && omniaManager.shouldShowClosedNotchCall
-            && omniaManager.activeCallAlert != nil
+            && omniaState.shouldShowCall
+            && omniaState.activeCallAlert != nil
     }
 
     private var isShowingClosedOmniaSneakPeek: Bool {
@@ -74,8 +73,8 @@ struct ContentView: View {
             && !(coordinator.sneakPeek.show && Defaults[.inlineHUD] && coordinator.sneakPeek.type != .music && coordinator.sneakPeek.type != .battery)
             && vm.notchState == .closed
             && !vm.hideOnClosed
-            && omniaManager.shouldShowClosedNotchSneakPeek
-            && omniaManager.activeSneakPeek != nil
+            && omniaState.shouldShowSneakPeek
+            && omniaState.activeSneakPeek != nil
     }
 
     private var isShowingClosedAIUsage: Bool {
@@ -84,14 +83,14 @@ struct ContentView: View {
             && !coordinator.expandingView.show
             && vm.notchState == .closed
             && (!musicManager.isPlaying && musicManager.isPlayerIdle)
-            && Defaults[.enableAIUsage]
-            && Defaults[.showAIUsageOnClosedNotch]
-            && aiUsageManager.closedNotchProvider != nil
+            && enableAIUsage
+            && showAIUsageOnClosedNotch
+            && aiUsageState.hasClosedNotchContent
             && !vm.hideOnClosed
     }
 
     private var isShowingClosedAIUsageWings: Bool {
-        isShowingClosedAIUsage && Defaults[.aiUsageClosedNotchStyle] == .wings
+        isShowingClosedAIUsage && aiUsageClosedNotchStyle == .wings
     }
 
     private var isShowingClosedOmniaUnread: Bool {
@@ -102,7 +101,7 @@ struct ContentView: View {
             && (!musicManager.isPlaying && musicManager.isPlayerIdle)
             && !isShowingClosedAIUsage
             && !vm.hideOnClosed
-            && omniaManager.shouldShowClosedNotchUnreadBadge
+            && omniaState.shouldShowUnreadBadge
     }
 
     private var currentOpenNotchHeight: CGFloat {
@@ -112,8 +111,10 @@ struct ContentView: View {
         case .protonPass:
             return min(maxOpenNotchHeight, 288)
         case .aiUsage:
-            let count = max(1, aiUsageManager.providers.count)
-            let desired = 86 + CGFloat(count) * 62
+            let providers = aiUsageState.visibleProviders
+            let count = max(1, providers.count)
+            let extraRows = providers.filter { $0.tertiary != nil }.count
+            let desired = 86 + CGFloat(count) * 62 + CGFloat(extraRows) * 17
             return min(maxOpenNotchHeight, max(vm.notchSize.height, desired))
         default:
             return vm.notchSize.height
@@ -122,11 +123,12 @@ struct ContentView: View {
 
     private var shouldPreventAutoClose: Bool {
         vm.isBatteryPopoverActive
+            || vm.isUpdatePopoverActive
             || vm.isOmniaPopoverActive
             || vm.isSearchFieldActive
             || SharingStateManager.shared.preventNotchClose
-            || omniaManager.isComposing
-            || protonPassManager.isKeepingNotchOpen
+            || omniaState.isKeepingNotchOpen
+            || protonPassState.isKeepingNotchOpen
     }
 
     private var computedChinWidth: CGFloat {
@@ -198,7 +200,7 @@ struct ContentView: View {
                         vm.effectiveClosedNotchHeight == 0 ? 10 : 0
                     )
                 
-                mainLayout
+                let interactiveLayout = mainLayout
                     .frame(height: vm.notchState == .open ? currentOpenNotchHeight : nil)
                     .conditionalModifier(true) { view in
                         let openAnimation = Animation.spring(response: 0.42, dampingFraction: 0.8, blendDuration: 0)
@@ -214,7 +216,7 @@ struct ContentView: View {
                         handleHover(hovering)
                     }
                     .onTapGesture {
-                        if isShowingClosedOmniaSneakPeek, let peek = omniaManager.activeSneakPeek {
+                        if isShowingClosedOmniaSneakPeek, let peek = omniaState.activeSneakPeek {
                             openOmniaChat(peek.roomID)
                             return
                         }
@@ -240,19 +242,10 @@ struct ContentView: View {
                                 handleUpGesture(translation: translation, phase: phase)
                             }
                     }
+
+                let notifiedLayout = interactiveLayout
                     .onReceive(NotificationCenter.default.publisher(for: .sharingDidFinish)) { _ in
-                        if vm.notchState == .open && !isHovering && !shouldPreventAutoClose {
-                            hoverTask?.cancel()
-                            hoverTask = Task {
-                                try? await Task.sleep(for: .milliseconds(100))
-                                guard !Task.isCancelled else { return }
-                                await MainActor.run {
-                                    if self.vm.notchState == .open && !self.isHovering && !self.shouldPreventAutoClose {
-                                        self.vm.close()
-                                    }
-                                }
-                            }
-                        }
+                        scheduleAutoCloseIfNeeded(afterMs: 100)
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .omniaDidClickOutside)) { _ in
                         if vm.notchState == .open && !isHovering && !shouldPreventAutoClose {
@@ -267,96 +260,24 @@ struct ContentView: View {
                             vm.close()
                         }
                     }
-                    .onChange(of: protonPassManager.isKeepingNotchOpen) { _, isKeeping in
-                        if !isKeeping && !isHovering && vm.notchState == .open && !shouldPreventAutoClose {
-                            hoverTask?.cancel()
-                            hoverTask = Task {
-                                try? await Task.sleep(for: .milliseconds(120))
-                                guard !Task.isCancelled else { return }
-                                await MainActor.run {
-                                    if !self.isHovering && self.vm.notchState == .open && !self.shouldPreventAutoClose {
-                                        self.vm.close()
-                                    }
-                                }
-                            }
+                    .onReceive(NotificationCenter.default.publisher(for: .omniaOpenNotchToChat)) { _ in
+                        if vm.notchState == .closed {
+                            doOpen()
                         }
                     }
-                    .onChange(of: vm.isSearchFieldActive) { _, isActive in
-                        if !isActive && !isHovering && vm.notchState == .open && !shouldPreventAutoClose {
-                            hoverTask?.cancel()
-                            hoverTask = Task {
-                                try? await Task.sleep(for: .milliseconds(140))
-                                guard !Task.isCancelled else { return }
-                                await MainActor.run {
-                                    if !self.isHovering && self.vm.notchState == .open && !self.shouldPreventAutoClose {
-                                        self.vm.close()
-                                    }
-                                }
-                            }
+                    .onChange(of: shouldPreventAutoClose) { _, preventing in
+                        if !preventing {
+                            scheduleAutoCloseIfNeeded(afterMs: 120)
                         }
                     }
                     .onChange(of: vm.notchState) { _, newState in
-                        if newState == .closed && isHovering {
-                            withAnimation {
-                                isHovering = false
-                            }
-                        }
-                        if newState == .closed && omniaManager.isComposing {
-                            omniaManager.endComposing()
-                        }
-                        syncOmniaKeyInputAvailability()
+                        handleNotchStateChange(newState)
                     }
                     .onChange(of: coordinator.currentView) { _, newView in
-                        if newView != .omnia && omniaManager.isComposing {
-                            omniaManager.endComposing()
-                        }
-                        if newView != .protonPass && protonPassManager.isKeepingNotchOpen {
-                            protonPassManager.cancelKeepOpen()
-                        }
-                        syncOmniaKeyInputAvailability()
+                        handleCurrentViewChange(newView)
                     }
-                    .onChange(of: vm.isBatteryPopoverActive) {
-                        if !vm.isBatteryPopoverActive && !isHovering && vm.notchState == .open && !shouldPreventAutoClose {
-                            hoverTask?.cancel()
-                            hoverTask = Task {
-                                try? await Task.sleep(for: .milliseconds(100))
-                                guard !Task.isCancelled else { return }
-                                await MainActor.run {
-                                    if !self.isHovering && self.vm.notchState == .open && !self.shouldPreventAutoClose {
-                                        self.vm.close()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .onChange(of: vm.activeOmniaPopovers) {
-                        if !vm.isOmniaPopoverActive && !isHovering && vm.notchState == .open && !shouldPreventAutoClose {
-                            hoverTask?.cancel()
-                            hoverTask = Task {
-                                try? await Task.sleep(for: .milliseconds(100))
-                                guard !Task.isCancelled else { return }
-                                await MainActor.run {
-                                    if !self.isHovering && self.vm.notchState == .open && !self.shouldPreventAutoClose {
-                                        self.vm.close()
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .onChange(of: omniaManager.isComposing) { _, isComposing in
-                        if !isComposing && !isHovering && vm.notchState == .open && !shouldPreventAutoClose {
-                            hoverTask?.cancel()
-                            hoverTask = Task {
-                                try? await Task.sleep(for: .milliseconds(120))
-                                guard !Task.isCancelled else { return }
-                                await MainActor.run {
-                                    if !self.isHovering && self.vm.notchState == .open && !self.shouldPreventAutoClose {
-                                        self.vm.close()
-                                    }
-                                }
-                            }
-                        }
-                    }
+
+                notifiedLayout
                     .sensoryFeedback(.alignment, trigger: haptics)
                     .contextMenu {
                         Button("Settings") {
@@ -365,11 +286,6 @@ struct ContentView: View {
                             }
                         }
                         .keyboardShortcut(KeyEquivalent(","), modifiers: .command)
-                        //                    Button("Edit") { // Doesnt work....
-                        //                        let dn = DynamicNotch(content: EditPanelView())
-                        //                        dn.toggle()
-                        //                    }
-                        //                    .keyboardShortcut("E", modifiers: .command)
                     }
                 if vm.chinHeight > 0 {
                     Rectangle()
@@ -411,7 +327,7 @@ struct ContentView: View {
                 }
 
                 vm.dropEvent = false
-                if !SharingStateManager.shared.preventNotchClose && !omniaManager.isComposing {
+                if !SharingStateManager.shared.preventNotchClose && !omniaState.isKeepingNotchOpen {
                     vm.close()
                 }
             }
@@ -436,38 +352,18 @@ struct ContentView: View {
                     if coordinator.expandingView.type == .battery && coordinator.expandingView.show
                         && vm.notchState == .closed && Defaults[.showPowerStatusNotifications]
                     {
-                        HStack(spacing: 0) {
-                            HStack {
-                                Text(batteryModel.statusText)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white)
-                            }
-
-                            Rectangle()
-                                .fill(.black)
-                                .frame(width: vm.closedNotchSize.width + 10)
-
-                            HStack {
-                                BoringBatteryView(
-                                    batteryWidth: 30,
-                                    isCharging: batteryModel.isCharging,
-                                    isInLowPowerMode: batteryModel.isInLowPowerMode,
-                                    isPluggedIn: batteryModel.isPluggedIn,
-                                    levelBattery: batteryModel.levelBattery,
-                                    isForNotification: true
-                                )
-                            }
-                            .frame(width: 76, alignment: .trailing)
-                        }
-                        .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
+                        BatteryNotificationClosedNotchView(
+                            closedNotchWidth: vm.closedNotchSize.width,
+                            closedNotchHeight: vm.effectiveClosedNotchHeight
+                        )
                       } else if coordinator.sneakPeek.show && Defaults[.inlineHUD] && (coordinator.sneakPeek.type != .music) && (coordinator.sneakPeek.type != .battery) && vm.notchState == .closed {
                           InlineHUD(type: $coordinator.sneakPeek.type, value: $coordinator.sneakPeek.value, icon: $coordinator.sneakPeek.icon, hoverAnimation: $isHovering, gestureProgress: $gestureProgress)
                               .transition(.opacity)
-                      } else if isShowingClosedOmniaCall, let callAlert = omniaManager.activeCallAlert {
+                      } else if isShowingClosedOmniaCall, let callAlert = omniaState.activeCallAlert {
                           OmniaClosedCallView(alert: callAlert)
                               .frame(alignment: .center)
                               .transition(.opacity)
-                      } else if isShowingClosedOmniaSneakPeek, let peekItem = omniaManager.activeSneakPeek {
+                      } else if isShowingClosedOmniaSneakPeek, let peekItem = omniaState.activeSneakPeek {
                           OmniaClosedSneakPeekView(item: peekItem)
                               .frame(alignment: .center)
                               .transition(.opacity)
@@ -711,9 +607,54 @@ struct ContentView: View {
         }
     }
 
+    private func scheduleAutoCloseIfNeeded(afterMs milliseconds: Int) {
+        guard vm.notchState == .open, !isHovering, !shouldPreventAutoClose else { return }
+        hoverTask?.cancel()
+        hoverTask = Task {
+            try? await Task.sleep(for: .milliseconds(milliseconds))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if !self.isHovering && self.vm.notchState == .open && !self.shouldPreventAutoClose {
+                    self.vm.close()
+                }
+            }
+        }
+    }
+
+    private func handleNotchStateChange(_ newState: NotchState) {
+        if newState == .closed && isHovering {
+            withAnimation {
+                isHovering = false
+            }
+        }
+        if newState == .closed && omniaState.isKeepingNotchOpen {
+            OmniaManager.shared.endComposing()
+        }
+        if newState == .open && coordinator.currentView == .aiUsage {
+            AIUsageManager.shared.refreshIfStale(tabOpening: true)
+        }
+        syncOmniaKeyInputAvailability()
+    }
+
+    private func handleCurrentViewChange(_ newView: NotchViews) {
+        if newView != .omnia && omniaState.isKeepingNotchOpen {
+            OmniaManager.shared.endComposing()
+        }
+        if newView != .protonPass {
+            ProtonPassManager.shared.handleTabHidden()
+            if protonPassState.isKeepingNotchOpen {
+                ProtonPassManager.shared.cancelKeepOpen()
+            }
+        }
+        if newView == .aiUsage && vm.notchState == .open {
+            AIUsageManager.shared.refreshIfStale(tabOpening: true)
+        }
+        syncOmniaKeyInputAvailability()
+    }
+
     private func openOmniaChat(_ roomID: String) {
-        omniaManager.dismissSneakPeek()
-        omniaManager.selectChat(roomID)
+        OmniaManager.shared.dismissSneakPeek()
+        OmniaManager.shared.selectChat(roomID)
         coordinator.currentView = .omnia
         doOpen()
     }
@@ -725,7 +666,7 @@ struct ContentView: View {
             return
         }
         let allow = (vm.notchState == .open && coordinator.currentView == .omnia)
-            || omniaManager.isComposing
+            || omniaState.isKeepingNotchOpen
         NotificationCenter.default.post(
             name: .omniaKeyInputChanged,
             object: nil,
@@ -828,8 +769,8 @@ struct ContentView: View {
             withAnimation(animationSpring) {
                 isHovering = false
             }
-            if !SharingStateManager.shared.preventNotchClose && !omniaManager.isComposing {
-                protonPassManager.cancelKeepOpen()
+            if !SharingStateManager.shared.preventNotchClose && !omniaState.isKeepingNotchOpen {
+                ProtonPassManager.shared.cancelKeepOpen()
                 gestureProgress = .zero
                 vm.close()
             }
@@ -838,6 +779,39 @@ struct ContentView: View {
                 haptics.toggle()
             }
         }
+    }
+}
+
+private struct BatteryNotificationClosedNotchView: View {
+    @ObservedObject var batteryModel = BatteryStatusViewModel.shared
+    let closedNotchWidth: CGFloat
+    let closedNotchHeight: CGFloat
+
+    var body: some View {
+        HStack(spacing: 0) {
+            HStack {
+                Text(batteryModel.statusText)
+                    .font(.subheadline)
+                    .foregroundStyle(.white)
+            }
+
+            Rectangle()
+                .fill(.black)
+                .frame(width: closedNotchWidth + 10)
+
+            HStack {
+                BoringBatteryView(
+                    batteryWidth: 30,
+                    isCharging: batteryModel.isCharging,
+                    isInLowPowerMode: batteryModel.isInLowPowerMode,
+                    isPluggedIn: batteryModel.isPluggedIn,
+                    levelBattery: batteryModel.levelBattery,
+                    isForNotification: true
+                )
+            }
+            .frame(width: 76, alignment: .trailing)
+        }
+        .frame(height: closedNotchHeight, alignment: .center)
     }
 }
 

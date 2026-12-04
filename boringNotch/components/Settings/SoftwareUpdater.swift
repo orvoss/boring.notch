@@ -6,14 +6,13 @@
 //
 
 import Defaults
-import Sparkle
 import SwiftUI
 
 struct CheckForUpdatesView: View {
     @ObservedObject private var forkUpdater = ForkUpdateManager.shared
     private let openSettingsOnAction: Bool
 
-    init(updater: SPUUpdater, openSettingsOnAction: Bool = false) {
+    init(openSettingsOnAction: Bool = false) {
         self.openSettingsOnAction = openSettingsOnAction
     }
 
@@ -53,7 +52,7 @@ struct CheckForUpdatesView: View {
 struct UpdaterSettingsView: View {
     @ObservedObject private var forkUpdater = ForkUpdateManager.shared
 
-    init(updater: SPUUpdater) {}
+    init() {}
 
     var body: some View {
         Section {

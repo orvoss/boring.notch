@@ -10,7 +10,6 @@ import Defaults
 import EventKit
 import KeyboardShortcuts
 import LaunchAtLogin
-import Sparkle
 import SwiftUI
 import SwiftUIIntrospect
 
@@ -18,11 +17,7 @@ struct SettingsView: View {
     @State private var selectedTab = "General"
     @State private var accentColorUpdateTrigger = UUID()
 
-    let updaterController: SPUStandardUpdaterController?
-
-    init(updaterController: SPUStandardUpdaterController? = nil) {
-        self.updaterController = updaterController
-    }
+    init() {}
 
     var body: some View {
         NavigationSplitView {
@@ -111,15 +106,7 @@ struct SettingsView: View {
                 case "Advanced":
                     Advanced()
                 case "About":
-                    if let controller = updaterController {
-                        About(updaterController: controller)
-                    } else {
-                        // Fallback with a default controller
-                        About(
-                            updaterController: SPUStandardUpdaterController(
-                                startingUpdater: false, updaterDelegate: nil,
-                                userDriverDelegate: nil))
-                    }
+                    About()
                 default:
                     GeneralSettings()
                 }
@@ -855,7 +842,6 @@ struct About: View {
     @State private var showBuildNumber: Bool = false
     @State private var copiedMergePrompt: Bool = false
     @ObservedObject var upstreamManager = UpstreamUpdateManager.shared
-    let updaterController: SPUStandardUpdaterController
     @Environment(\.openWindow) var openWindow
     var body: some View {
         VStack {
@@ -886,7 +872,7 @@ struct About: View {
                     Text("Version info")
                 }
 
-                UpdaterSettingsView(updater: updaterController.updater)
+                UpdaterSettingsView()
 
                 Section {
                     Defaults.Toggle(key: .enableUpstreamUpdateCheck) {
@@ -1004,7 +990,7 @@ struct About: View {
             //                openWindow(id: "onboarding")
             //            }
             //            .controlSize(.extraLarge)
-            CheckForUpdatesView(updater: updaterController.updater)
+            CheckForUpdatesView()
         }
         .navigationTitle("About")
     }
@@ -1840,6 +1826,7 @@ struct Shortcuts: View {
             }
             Section {
                 KeyboardShortcuts.Recorder("Toggle Notch Open:", name: .toggleNotchOpen)
+                KeyboardShortcuts.Recorder("Open AI Usage:", name: .openAIUsage)
                 KeyboardShortcuts.Recorder("Open omnia in Notch:", name: .openOmniaNotch)
                 KeyboardShortcuts.Recorder("Open Proton Pass:", name: .openProtonPass)
             } header: {
@@ -1911,7 +1898,11 @@ struct AIUsageSettings: View {
     @Default(.aiUsageClosedNotchMinPercent) var aiUsageClosedNotchMinPercent
     @Default(.enableCLIProxy) var enableCLIProxy
     @Default(.cliProxyBaseURL) var cliProxyBaseURL
-    @Default(.cliProxyManagementKey) var cliProxyManagementKey
+    @Default(.enableLocalCodexBar) var enableLocalCodexBar
+    @Default(.aiUsageAntigravityAllModels) var aiUsageAntigravityAllModels
+
+    @State private var cliProxyKeyInput: String = CLIProxyKeyStore.load()
+    @State private var keySaveTask: Task<Void, Never>?
 
     var body: some View {
         Form {
@@ -1925,9 +1916,40 @@ struct AIUsageSettings: View {
                     .textFieldStyle(.roundedBorder)
                     .disabled(!enableAIUsage || !enableCLIProxy)
 
-                SecureField("Management Key", text: $cliProxyManagementKey, prompt: Text("Paste CLIProxy management key"))
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(!enableAIUsage || !enableCLIProxy)
+                HStack(spacing: 6) {
+                    SecureField("Management Key", text: $cliProxyKeyInput, prompt: Text("Paste CLIProxy management key"))
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(!enableAIUsage || !enableCLIProxy)
+                        .onChange(of: cliProxyKeyInput) { _, newValue in
+                            keySaveTask?.cancel()
+                            keySaveTask = Task {
+                                try? await Task.sleep(for: .milliseconds(450))
+                                guard !Task.isCancelled else { return }
+                                await MainActor.run {
+                                    saveCLIProxyKey(newValue)
+                                }
+                            }
+                        }
+                        .onSubmit {
+                            keySaveTask?.cancel()
+                            saveCLIProxyKey(cliProxyKeyInput)
+                        }
+
+                    if !cliProxyKeyInput.isEmpty {
+                        Button("Clear") {
+                            keySaveTask?.cancel()
+                            cliProxyKeyInput = ""
+                            CLIProxyKeyStore.delete()
+                            manager.cliProxyCredentialsChanged()
+                        }
+                        .disabled(!enableAIUsage || !enableCLIProxy)
+                    }
+                }
+
+                Defaults.Toggle(key: .aiUsageAntigravityAllModels) {
+                    Text("Show all Antigravity model groups (include non-Gemini)")
+                }
+                .disabled(!enableAIUsage || !enableCLIProxy)
 
                 HStack {
                     Text("Status")
@@ -1941,6 +1963,8 @@ struct AIUsageSettings: View {
 
                 HStack {
                     Button("Test & Refresh") {
+                        keySaveTask?.cancel()
+                        saveCLIProxyKey(cliProxyKeyInput)
                         manager.refresh()
                     }
                     .disabled(manager.isLoading || !enableAIUsage)
@@ -1955,7 +1979,7 @@ struct AIUsageSettings: View {
             } header: {
                 Text("CLIProxy (Antigravity & Claude)")
             } footer: {
-                Text("Fetches live 5h & weekly quotas for active Claude and Antigravity accounts via CLIProxy's management API.")
+                Text("Fetches live 5h & weekly quotas via CLIProxy's management API over HTTPS. The management key is stored in a 0600 backup-excluded file in Application Support, never in UserDefaults.")
             }
 
             Section {
@@ -2013,6 +2037,11 @@ struct AIUsageSettings: View {
             }
 
             Section {
+                Defaults.Toggle(key: .enableLocalCodexBar) {
+                    Text("Auto-detect local CodexBar CLI")
+                }
+                .disabled(!enableAIUsage)
+
                 HStack {
                     Text("CodexBar CLI")
                     Spacer()
@@ -2030,13 +2059,34 @@ struct AIUsageSettings: View {
 
                 TextField("Custom codexbar path (optional)", text: $aiUsageCustomCLIPath)
                     .textFieldStyle(.roundedBorder)
+                    .disabled(!enableAIUsage || !enableLocalCodexBar)
             } header: {
                 Text("CodexBar (Optional)")
             } footer: {
                 Text("Optionally supplements CLIProxy with local CodexBar providers (codexbar usage --format json).")
             }
+
+            Section {
+                KeyboardShortcuts.Recorder("Open AI Usage:", name: .openAIUsage)
+            } header: {
+                Text("Keyboard Shortcut")
+            }
         }
         .navigationTitle("AI Usage")
+        .onAppear {
+            CLIProxyKeyStore.migrateFromDefaultsIfNeeded()
+            cliProxyKeyInput = CLIProxyKeyStore.load()
+        }
+    }
+
+    private func saveCLIProxyKey(_ rawValue: String) {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            CLIProxyKeyStore.delete()
+        } else {
+            _ = CLIProxyKeyStore.save(trimmed)
+        }
+        manager.cliProxyCredentialsChanged()
     }
 }
 
@@ -2311,6 +2361,9 @@ struct ProtonPassSettings: View {
     @Default(.protonPassCustomCLIPath) var customCLIPath
     @Default(.protonPassKeepOpenSeconds) var keepOpenSeconds
     @Default(.protonPassClipboardClearSeconds) var clipboardClearSeconds
+    @Default(.protonPassRequireBiometrics) var requireBiometrics
+    @Default(.protonPassMatchBrowserTab) var matchBrowserTab
+    @State private var unlockCode: String = ""
 
     private var statusText: String {
         switch manager.authState {
@@ -2327,6 +2380,9 @@ struct ProtonPassSettings: View {
         case .sessionLocked:
             return "Session locked"
         case .authenticated:
+            if manager.isAppLocked {
+                return "Locked"
+            }
             if let email = manager.accountEmail, !email.isEmpty {
                 return "Signed in (\(email))"
             }
@@ -2338,7 +2394,7 @@ struct ProtonPassSettings: View {
 
     private var statusColor: Color {
         switch manager.authState {
-        case .authenticated: return .green
+        case .authenticated: return manager.isAppLocked ? .orange : .green
         case .notInstalled, .error: return .red
         case .notAuthenticated, .sessionLocked: return .orange
         case .idle, .checking, .loggingIn: return .secondary
@@ -2362,43 +2418,104 @@ struct ProtonPassSettings: View {
                         .truncationMode(.tail)
                 }
 
-                HStack {
-                    if case .loggingIn = manager.authState {
-                        Button("Cancel Sign-In") {
-                            manager.cancelBrowserLogin()
+                if manager.authState == .sessionLocked || (manager.authState == .authenticated && manager.isAppLocked) {
+                    if manager.authState == .sessionLocked {
+                        SecureField("Unlock PIN or password", text: $unlockCode)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                submitUnlock()
+                            }
+                    }
+
+                    if let error = manager.errorMessage, !error.isEmpty {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+
+                    HStack {
+                        if manager.isAppLocked && manager.authState == .authenticated {
+                            Button("Unlock with Touch ID") {
+                                manager.unlockWithBiometrics()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(manager.isLoading)
+                        } else {
+                            Button("Unlock Session") {
+                                submitUnlock()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(unlockCode.isEmpty || manager.isLoading)
+
+                            if manager.isBiometricUnlockAvailable {
+                                Button("Touch ID") {
+                                    manager.unlockWithBiometrics()
+                                }
+                                .disabled(manager.isLoading)
+                            }
                         }
-                    } else if manager.authState == .authenticated {
-                        Button("Refresh Vaults") {
-                            manager.refresh(force: true)
-                        }
-                        .disabled(manager.isLoading)
 
                         Spacer()
 
                         Button("Sign Out", role: .destructive) {
+                            unlockCode = ""
                             manager.logout()
                         }
-                    } else {
-                        Button("Sign in via Browser") {
-                            manager.startBrowserLogin()
-                        }
-                        .disabled(manager.detectedCLIPath == nil)
+                    }
+                } else {
+                    HStack {
+                        if case .loggingIn = manager.authState {
+                            Button("Cancel Sign-In") {
+                                manager.cancelBrowserLogin()
+                            }
+                        } else if manager.authState == .authenticated {
+                            Button("Refresh Vaults") {
+                                manager.refresh(force: true)
+                            }
+                            .disabled(manager.isLoading)
 
-                        Button("Check Session") {
-                            manager.refresh(force: true)
+                            Button("Lock Session") {
+                                manager.lockSession()
+                            }
+                            .disabled(manager.isLoading)
+
+                            Spacer()
+
+                            Button("Sign Out", role: .destructive) {
+                                manager.logout()
+                            }
+                        } else {
+                            Button("Sign in via Browser") {
+                                manager.startBrowserLogin()
+                            }
+                            .disabled(manager.detectedCLIPath == nil)
+
+                            Button("Check Session") {
+                                manager.refresh(force: true)
+                            }
+                            .disabled(manager.isLoading)
                         }
-                        .disabled(manager.isLoading)
                     }
                 }
             } header: {
                 Text("Proton Pass")
             } footer: {
-                Text("Uses Proton's official pass-cli (brew install protonpass/tap/pass-cli). Decrypted secrets stay in memory only, are evicted 2 minutes after closing the notch, and are wiped immediately on sleep or screen lock.")
+                Text("Uses Proton's official pass-cli (brew install protonpass/tap/pass-cli). Decrypted secrets stay in memory only, are hidden from screen recording while visible, are evicted 2 minutes after closing the notch, and are wiped immediately on sleep or screen lock.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section {
+                Defaults.Toggle(key: .protonPassRequireBiometrics) {
+                    Text("Require Touch ID / Biometrics on unlock")
+                }
+                .disabled(!enableProtonPass)
+
+                Defaults.Toggle(key: .protonPassMatchBrowserTab) {
+                    Text("Suggest logins matching active browser tab domain")
+                }
+                .disabled(!enableProtonPass)
+
                 Picker("Stay open after copying", selection: $keepOpenSeconds) {
                     Text("30 seconds").tag(30)
                     Text("60 seconds (Default)").tag(60)
@@ -2417,7 +2534,7 @@ struct ProtonPassSettings: View {
             } header: {
                 Text("Behavior & Security")
             } footer: {
-                Text("Keeping the notch open after copying lets you paste your email/username, then immediately click Password and TOTP without re-searching or losing focus. Passwords, TOTP codes, notes, and hidden fields are marked concealed so clipboard managers ignore them.")
+                Text("Keeping the notch open after copying lets you paste your email/username, then immediately click Password and TOTP without re-searching or losing focus. Copied secrets are restricted to this Mac (no Universal Clipboard Handoff) and marked concealed so clipboard managers ignore them.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -2452,6 +2569,13 @@ struct ProtonPassSettings: View {
         }
         .accentColor(.effectiveAccent)
         .navigationTitle("Proton Pass")
+    }
+
+    private func submitUnlock() {
+        let code = unlockCode
+        guard !code.isEmpty else { return }
+        unlockCode = ""
+        manager.unlockSession(code: code)
     }
 }
 

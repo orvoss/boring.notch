@@ -89,6 +89,7 @@ enum OmniaKeychain {
             attributes: [.posixPermissions: NSNumber(value: 0o700)]
         )
         try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: dir.path)
+        excludeFromBackup(dir)
 
         let tempURL = dir.appendingPathComponent(".\(destURL.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false)
         guard fm.createFile(
@@ -106,9 +107,19 @@ enum OmniaKeychain {
                 try fm.moveItem(at: tempURL, to: destURL)
             }
             try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: destURL.path)
+            // Replacing an item can drop its resource values, so set the flag again on the final file.
+            excludeFromBackup(destURL)
         } catch {
             try? fm.removeItem(at: tempURL)
             throw error
         }
+    }
+
+    /// Keeps the session and sync cache out of Time Machine and other backups (best effort).
+    private nonisolated static func excludeFromBackup(_ url: URL) {
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? target.setResourceValues(values)
     }
 }

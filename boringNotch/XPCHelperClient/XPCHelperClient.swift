@@ -11,6 +11,8 @@ final class XPCHelperClient: NSObject {
     private var connection: NSXPCConnection?
     private var lastKnownAuthorization: Bool?
     private var monitoringTask: Task<Void, Never>?
+    private var monitorObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
+    private let monitorLock = NSLock()
     
     deinit {
         connection?.invalidate()
@@ -70,29 +72,75 @@ final class XPCHelperClient: NSObject {
     }
 
     // MARK: - Monitoring
+    /// Starts monitoring accessibility authorization.
+    ///
+    /// Monitoring is event-driven: the system posts `com.apple.accessibility.api` when
+    /// trust changes, and we also re-check after the Mac wakes (the helper connection
+    /// is re-established on demand). While access has not been granted yet, a
+    /// fallback check runs with exponential backoff (starting at `interval`, capped
+    /// at 30s) and stops as soon as access is granted, so there is no forever-polling timer.
     nonisolated func startMonitoringAccessibilityAuthorization(every interval: TimeInterval = 3.0) {
         // Ensure only one monitor exists
         stopMonitoringAccessibilityAuthorization()
-        monitoringTask = Task.detached { [weak self] in
-            guard let self = self else { return }
-            while !Task.isCancelled {
-                // Call the helper method periodically which will notify on change
-                _ = await self.isAccessibilityAuthorized()
-                do {
-                    try await Task.sleep(for: .seconds(interval))
-                } catch { break }
+
+        let recheck: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task.detached { [weak self] in
+                // The accessibility notification can arrive slightly before the trust state is updated.
+                try? await Task.sleep(for: .milliseconds(300))
+                _ = await self?.isAccessibilityAuthorized()
             }
         }
+        let distributedCenter: NotificationCenter = DistributedNotificationCenter.default()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let observers: [(center: NotificationCenter, token: NSObjectProtocol)] = [
+            (distributedCenter, distributedCenter.addObserver(
+                forName: Notification.Name("com.apple.accessibility.api"),
+                object: nil, queue: nil, using: recheck)),
+            (workspaceCenter, workspaceCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil, queue: nil, using: recheck)),
+        ]
+
+        let task = Task.detached { [weak self] in
+            var delay = max(interval, 0.5)
+            let maxDelay = max(delay, 30.0)
+            while !Task.isCancelled {
+                guard let self = self else { return }
+                // Checking notifies observers on change.
+                let authorized = await self.isAccessibilityAuthorized()
+                if authorized { return }  // From here on, rely on the notifications above.
+                do {
+                    try await Task.sleep(for: .seconds(delay))
+                } catch { return }
+                delay = min(delay * 2, maxDelay)
+            }
+        }
+
+        monitorLock.lock()
+        monitorObservers = observers
+        monitoringTask = task
+        monitorLock.unlock()
     }
 
     nonisolated func stopMonitoringAccessibilityAuthorization() {
-        monitoringTask?.cancel()
+        monitorLock.lock()
+        let task = monitoringTask
+        let observers = monitorObservers
         monitoringTask = nil
+        monitorObservers = []
+        monitorLock.unlock()
+
+        task?.cancel()
+        for observer in observers {
+            observer.center.removeObserver(observer.token)
+        }
     }
 
     // Expose whether the client is actively monitoring (useful for tests/debug)
     var isMonitoring: Bool {
-        return monitoringTask != nil
+        monitorLock.lock()
+        defer { monitorLock.unlock() }
+        return monitoringTask != nil || !monitorObservers.isEmpty
     }
     
     // MARK: - Accessibility
