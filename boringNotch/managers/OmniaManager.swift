@@ -149,7 +149,7 @@ final class OmniaClosedNotchState: ObservableObject {
             return true
         case .automatic:
             return Defaults[.omniaClosedNotchMode] == .unreadWhenIdle
-        case .music, .aiUsage, .face, .none:
+        case .music, .aiUsage, .face, .cat, .none:
             return false
         }
     }
@@ -751,7 +751,7 @@ final class OmniaManager: ObservableObject {
             return true
         case .automatic:
             return Defaults[.omniaClosedNotchMode] == .unreadWhenIdle
-        case .music, .aiUsage, .face, .none:
+        case .music, .aiUsage, .face, .cat, .none:
             return false
         }
     }

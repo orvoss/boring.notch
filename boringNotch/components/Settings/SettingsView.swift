@@ -155,6 +155,7 @@ struct GeneralSettings: View {
     @Default(.enableGestures) var enableGestures
     @Default(.openNotchOnHover) var openNotchOnHover
     @Default(.closedNotchDefaultView) var closedNotchDefaultView
+    @Default(.notchCatStyle) var notchCatStyle
     @Default(.enableAIUsage) var enableAIUsage
     @Default(.enableOmnia) var enableOmnia
     
@@ -376,10 +377,20 @@ struct GeneralSettings: View {
             if closedNotchDefaultView == .aiUsage
                 || closedNotchDefaultView == .omnia
                 || closedNotchDefaultView == .face
+                || closedNotchDefaultView == .cat
             {
                 Defaults.Toggle(key: .closedNotchAllowMusicOverride) {
                     Text("Show music live activity while playing")
                 }
+            }
+
+            if closedNotchDefaultView == .cat {
+                Picker("Cat style", selection: $notchCatStyle) {
+                    ForEach(NotchCatStyle.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
+                }
+                NotchCatPreviewCard(style: notchCatStyle)
             }
 
             if closedNotchDefaultView == .aiUsage && !enableAIUsage {
@@ -1299,7 +1310,37 @@ struct Appearance: View {
     @Default(.customVisualizers) var customVisualizers
     @Default(.selectedVisualizer) var selectedVisualizer
     @Default(.showNotHumanFace) var showNotHumanFace
+    @Default(.idleNotchAnimation) var idleNotchAnimation
+    @Default(.notchCatStyle) var notchCatStyle
     @Default(.closedNotchDefaultView) var closedNotchDefaultView
+
+    private var effectiveIdleAnimation: IdleNotchAnimation {
+        idleNotchAnimation ?? (showNotHumanFace ? .face : .none)
+    }
+
+    private var idleAnimationBinding: Binding<IdleNotchAnimation> {
+        Binding(
+            get: { effectiveIdleAnimation },
+            set: { newValue in
+                idleNotchAnimation = newValue
+                showNotHumanFace = (newValue == .face)
+            }
+        )
+    }
+
+    private var isIdleAnimationOverridden: Bool {
+        guard effectiveIdleAnimation != .none else { return false }
+        switch closedNotchDefaultView {
+        case .automatic:
+            return false
+        case .face:
+            return effectiveIdleAnimation != .face
+        case .cat:
+            return effectiveIdleAnimation != .cat
+        case .music, .aiUsage, .omnia, .none:
+            return true
+        }
+    }
 
     let icons: [String] = ["logo2"]
     @State private var selectedIcon: String = "logo2"
@@ -1523,10 +1564,20 @@ struct Appearance: View {
                     Text("Square")
                         .tag(MirrorShapeEnum.rectangle)
                 }
-                Defaults.Toggle(key: .showNotHumanFace) {
-                    Text("Show cool face animation while inactive")
+                Picker("Idle animation while inactive", selection: idleAnimationBinding) {
+                    ForEach(IdleNotchAnimation.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
                 }
-                if showNotHumanFace && closedNotchDefaultView != .automatic && closedNotchDefaultView != .face {
+                if effectiveIdleAnimation == .cat {
+                    Picker("Cat style", selection: $notchCatStyle) {
+                        ForEach(NotchCatStyle.allCases) { option in
+                            Text(option.displayName).tag(option)
+                        }
+                    }
+                    NotchCatPreviewCard(style: notchCatStyle)
+                }
+                if isIdleAnimationOverridden {
                     Text("Overridden by Default view when minimised (\(closedNotchDefaultView.displayName)) in General settings.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

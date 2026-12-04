@@ -790,7 +790,7 @@ final class AIUsageManager: ObservableObject {
             return Defaults[.showAIUsageOnClosedNotch]
         case .aiUsage:
             return true
-        case .music, .omnia, .face, .none:
+        case .music, .omnia, .face, .cat, .none:
             return false
         }
     }

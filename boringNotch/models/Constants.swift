@@ -75,6 +75,7 @@ enum ClosedNotchDefaultView: String, CaseIterable, Identifiable, Defaults.Serial
     case aiUsage = "aiUsage"
     case omnia = "omnia"
     case face = "face"
+    case cat = "cat"
     case none = "none"
 
     var id: String { rawValue }
@@ -86,6 +87,7 @@ enum ClosedNotchDefaultView: String, CaseIterable, Identifiable, Defaults.Serial
         case .aiUsage: return "AI Usage"
         case .omnia: return "omnia Unread"
         case .face: return "Cool Face"
+        case .cat: return "Notch Cat"
         case .none: return "None (Empty)"
         }
     }
@@ -93,7 +95,7 @@ enum ClosedNotchDefaultView: String, CaseIterable, Identifiable, Defaults.Serial
     var description: String {
         switch self {
         case .automatic:
-            return "Shows Music while playing, then falls back to AI Usage, omnia unread, or Cool Face based on each feature's closed-notch settings."
+            return "Shows Music while playing, then falls back to AI Usage, omnia unread, or your idle animation based on each feature's closed-notch settings."
         case .music:
             return "Shows the music live activity while playing and keeps the notch blank when idle."
         case .aiUsage:
@@ -102,8 +104,50 @@ enum ClosedNotchDefaultView: String, CaseIterable, Identifiable, Defaults.Serial
             return "Shows the omnia unread badge when you have unread messages and stays blank when caught up."
         case .face:
             return "Shows the cool face animation when minimised."
+        case .cat:
+            return "Shows a cute animated cat that runs across the bar, lies down, and curls up to sleep when minimised."
         case .none:
             return "Keeps the minimised notch blank. Transient alerts such as HUDs, calls, and sneak peeks still appear if enabled."
+        }
+    }
+}
+
+// Idle animation shown in Automatic mode when no other closed-notch feature is active
+enum IdleNotchAnimation: String, CaseIterable, Identifiable, Defaults.Serializable, Sendable {
+    case none = "none"
+    case face = "face"
+    case cat = "cat"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .none: return "Off"
+        case .face: return "Cool Face"
+        case .cat: return "Notch Cat"
+        }
+    }
+}
+
+// Coat colorways for the animated notch cat
+enum NotchCatStyle: String, CaseIterable, Identifiable, Defaults.Serializable, Sendable {
+    case ginger = "ginger"
+    case white = "white"
+    case tuxedo = "tuxedo"
+    case calico = "calico"
+    case gray = "gray"
+    case void = "void"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .ginger: return "Ginger"
+        case .white: return "Snow"
+        case .tuxedo: return "Tuxedo"
+        case .calico: return "Calico"
+        case .gray: return "Gray Tabby"
+        case .void: return "Black Cat"
         }
     }
 }
@@ -153,6 +197,8 @@ extension Defaults.Keys {
     static let cornerRadiusScaling = Key<Bool>("cornerRadiusScaling", default: true)
 
     static let showNotHumanFace = Key<Bool>("showNotHumanFace", default: false)
+    static let idleNotchAnimation = Key<IdleNotchAnimation?>("idleNotchAnimation", default: nil)
+    static let notchCatStyle = Key<NotchCatStyle>("notchCatStyle", default: .ginger)
     static let tileShowLabels = Key<Bool>("tileShowLabels", default: false)
     static let showCalendar = Key<Bool>("showCalendar", default: false)
     static let hideCompletedReminders = Key<Bool>("hideCompletedReminders", default: true)

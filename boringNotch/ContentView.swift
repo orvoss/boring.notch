@@ -35,6 +35,7 @@ struct ContentView: View {
     @Default(.useMusicVisualizer) var useMusicVisualizer
 
     @Default(.showNotHumanFace) var showNotHumanFace
+    @Default(.idleNotchAnimation) var idleNotchAnimation
     @Default(.enableAIUsage) var enableAIUsage
     @Default(.showAIUsageOnClosedNotch) var showAIUsageOnClosedNotch
     @Default(.aiUsageClosedNotchStyle) var aiUsageClosedNotchStyle
@@ -64,6 +65,10 @@ struct ContentView: View {
         )
     }
 
+    private var effectiveIdleAnimation: IdleNotchAnimation {
+        idleNotchAnimation ?? (showNotHumanFace ? .face : .none)
+    }
+
     private var resolvedClosedNotchView: ClosedNotchResolvedView {
         ClosedNotchResolvedView.resolve(
             notchState: vm.notchState,
@@ -87,7 +92,7 @@ struct ContentView: View {
             omniaIsSignedIn: omniaState.isSignedIn,
             omniaClosedNotchMode: omniaClosedNotchMode,
             omniaUnreadCount: omniaState.unreadCount,
-            showNotHumanFace: showNotHumanFace
+            idleAnimation: effectiveIdleAnimation
         )
     }
 
@@ -158,7 +163,7 @@ struct ContentView: View {
             chinWidth += 60
         case .face:
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
-        case .inlineHUD, .none:
+        case .cat, .inlineHUD, .none:
             break
         }
 
@@ -403,6 +408,8 @@ struct ContentView: View {
                                 .frame(alignment: .center)
                         case .face:
                             BoringFaceAnimation()
+                        case .cat:
+                            NotchCatClosedView()
                         case .none:
                             Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
                         }
@@ -814,6 +821,7 @@ enum ClosedNotchResolvedView: Equatable {
     case aiUsage
     case omniaUnread
     case face
+    case cat
 
     static func resolve(
         notchState: NotchState,
@@ -837,7 +845,7 @@ enum ClosedNotchResolvedView: Equatable {
         omniaIsSignedIn: Bool,
         omniaClosedNotchMode: OmniaClosedNotchMode,
         omniaUnreadCount: Int,
-        showNotHumanFace: Bool
+        idleAnimation: IdleNotchAnimation
     ) -> ClosedNotchResolvedView {
         guard notchState == .closed else { return .none }
 
@@ -882,10 +890,14 @@ enum ClosedNotchResolvedView: Equatable {
             if canShowOmniaUnreadData && omniaClosedNotchMode == .unreadWhenIdle {
                 return .omniaUnread
             }
-            if showNotHumanFace {
+            switch idleAnimation {
+            case .face:
                 return .face
+            case .cat:
+                return .cat
+            case .none:
+                return .none
             }
-            return .none
 
         case .music:
             return isMusicActive ? .music : .none
@@ -907,6 +919,12 @@ enum ClosedNotchResolvedView: Equatable {
                 return .music
             }
             return .face
+
+        case .cat:
+            if allowMusicOverride && canShowMusic {
+                return .music
+            }
+            return .cat
 
         case .none:
             return .none

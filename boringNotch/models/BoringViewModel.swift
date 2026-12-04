@@ -119,6 +119,12 @@ class BoringViewModel: NSObject, ObservableObject {
             .store(in: &cancellables)
     }
 
+    // Whether the display hosting this notch has a hardware camera notch
+    var hasPhysicalNotch: Bool {
+        let currentScreen = screenUUID.flatMap { NSScreen.screen(withUUID: $0) } ?? NSScreen.main
+        return (currentScreen?.safeAreaInsets.top ?? 0) > 0
+    }
+
     // Computed property for effective notch height
     var effectiveClosedNotchHeight: CGFloat {
         let currentScreen = screenUUID.flatMap { NSScreen.screen(withUUID: $0) }
