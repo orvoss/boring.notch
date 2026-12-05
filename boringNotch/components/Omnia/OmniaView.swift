@@ -577,6 +577,18 @@ struct OmniaView: View {
             }
             .buttonStyle(.plain)
             .help("Retry")
+
+            Button {
+                manager.dismissConnectionError()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)

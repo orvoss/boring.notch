@@ -171,10 +171,14 @@ struct WheelPicker: View {
         return Int(ceil(Double(range) / Double(step))) + 1
     }
 
-    private func dateToString(for date: Date) -> String {
+    private static let weekdayFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "E"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func dateToString(for date: Date) -> String {
+        Self.weekdayFormatter.string(from: date)
     }
 }
 

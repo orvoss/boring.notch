@@ -27,10 +27,13 @@ class CalendarManager: ObservableObject {
     private let calendarService = CalendarService()
 
     private var eventStoreChangedObserver: NSObjectProtocol?
+    private var dayChangedObserver: NSObjectProtocol?
+    private var timeZoneChangedObserver: NSObjectProtocol?
 
     private init() {
         self.currentWeekStartDate = CalendarManager.startOfDay(Date())
         setupEventStoreChangedObserver()
+        setupCalendarEnvironmentObservers()
         Task {
             await reloadCalendarAndReminderLists()
         }
@@ -38,6 +41,12 @@ class CalendarManager: ObservableObject {
 
     deinit {
         if let observer = eventStoreChangedObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = dayChangedObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = timeZoneChangedObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -54,6 +63,31 @@ class CalendarManager: ObservableObject {
                 await self.updateEvents()
             }
         }
+    }
+
+    private func setupCalendarEnvironmentObservers() {
+        let refreshForDateChange: @Sendable (Notification) -> Void = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let today = CalendarManager.startOfDay(Date())
+                if self.currentWeekStartDate != today {
+                    self.currentWeekStartDate = today
+                }
+                await self.updateEvents()
+            }
+        }
+        dayChangedObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main,
+            using: refreshForDateChange
+        )
+        timeZoneChangedObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemTimeZoneDidChange,
+            object: nil,
+            queue: .main,
+            using: refreshForDateChange
+        )
     }
 
     @MainActor

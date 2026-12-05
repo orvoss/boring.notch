@@ -985,10 +985,14 @@ final class ProtonPassManager: ObservableObject {
                 }
                 if result.partialErrors.isEmpty {
                     self.errorMessage = nil
+                } else if result.partialErrors.count == 1 {
+                    self.errorMessage = result.partialErrors[0]
                 } else {
-                    self.errorMessage = result.partialErrors.count == 1
-                        ? result.partialErrors[0]
-                        : "\(result.partialErrors.count) vaults could not be loaded."
+                    let preview = result.partialErrors.prefix(2).joined(separator: " • ")
+                    let remaining = result.partialErrors.count - 2
+                    self.errorMessage = remaining > 0
+                        ? "\(preview) (+\(remaining) more)"
+                        : preview
                 }
                 self.isLoading = false
 

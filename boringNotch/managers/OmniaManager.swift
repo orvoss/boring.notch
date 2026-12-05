@@ -946,6 +946,10 @@ final class OmniaManager: ObservableObject {
         startSyncLoop()
     }
 
+    func dismissConnectionError() {
+        connectionError = nil
+    }
+
     private func startSyncLoop() {
         guard syncTask == nil, let initialCreds = credentials, Defaults[.enableOmnia] else { return }
         isSyncing = true

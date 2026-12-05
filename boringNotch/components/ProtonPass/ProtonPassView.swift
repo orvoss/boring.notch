@@ -228,6 +228,7 @@ struct ProtonPassView: View {
             .fixedSize()
             .disabled(manager.writableVaults.isEmpty)
             .help("Create a login, note or alias")
+            .accessibilityLabel("Create a login, note or alias")
 
             ProtonPassHeaderIconButton(
                 systemName: "wand.and.stars",
@@ -255,6 +256,7 @@ struct ProtonPassView: View {
             }
             .buttonStyle(.plain)
             .help("Refresh vaults (⌘R)")
+            .accessibilityLabel("Refresh vaults")
         }
     }
 

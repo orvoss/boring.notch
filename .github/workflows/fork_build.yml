@@ -71,6 +71,9 @@ jobs:
       - name: Run Proton Pass Tests
         run: bash scripts/run-proton-pass-tests.sh
 
+      - name: Run Maccy and Core Tests
+        run: bash scripts/run-maccy-and-core-tests.sh
+
       - name: Package App and Release Manifest
         run: |
           ls -la build/DerivedData/Build/Products/Release/

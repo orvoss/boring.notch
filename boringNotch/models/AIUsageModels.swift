@@ -202,6 +202,46 @@ struct AIUsageWindow: Equatable, Sendable {
         return nil
     }
 
+    private final class ISO8601FallbackParser: @unchecked Sendable {
+        static let shared = ISO8601FallbackParser()
+
+        private let lock = NSLock()
+        private let fracFormatter: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            return f
+        }()
+        private let baseFormatter: ISO8601DateFormatter = {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            return f
+        }()
+
+        func parse(_ value: String) -> Date? {
+            lock.lock()
+            defer { lock.unlock() }
+            if let date = fracFormatter.date(from: value) {
+                return date
+            }
+            if let date = baseFormatter.date(from: value) {
+                return date
+            }
+            // Handle high-precision fractional seconds (e.g. microseconds like .209518+00:00)
+            if let dotIndex = value.firstIndex(of: ".") {
+                let afterDot = value.index(after: dotIndex)
+                var suffixStart = afterDot
+                while suffixStart < value.endIndex && value[suffixStart].isNumber {
+                    suffixStart = value.index(after: suffixStart)
+                }
+                let stripped = String(value[..<dotIndex]) + String(value[suffixStart...])
+                if let date = baseFormatter.date(from: stripped) {
+                    return date
+                }
+            }
+            return nil
+        }
+    }
+
     static func parseISO8601(_ value: String) -> Date? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -213,32 +253,7 @@ struct AIUsageWindow: Equatable, Sendable {
             return date
         }
 
-        let fracFormatter = ISO8601DateFormatter()
-        fracFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fracFormatter.date(from: trimmed) {
-            return date
-        }
-
-        let baseFormatter = ISO8601DateFormatter()
-        baseFormatter.formatOptions = [.withInternetDateTime]
-        if let date = baseFormatter.date(from: trimmed) {
-            return date
-        }
-
-        // Handle high-precision fractional seconds (e.g. microseconds like .209518+00:00)
-        if let dotIndex = trimmed.firstIndex(of: ".") {
-            let afterDot = trimmed.index(after: dotIndex)
-            var suffixStart = afterDot
-            while suffixStart < trimmed.endIndex && trimmed[suffixStart].isNumber {
-                suffixStart = trimmed.index(after: suffixStart)
-            }
-            let stripped = String(trimmed[..<dotIndex]) + String(trimmed[suffixStart...])
-            if let date = baseFormatter.date(from: stripped) {
-                return date
-            }
-        }
-
-        return nil
+        return ISO8601FallbackParser.shared.parse(trimmed)
     }
 }
 
