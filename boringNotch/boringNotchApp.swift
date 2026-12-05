@@ -419,7 +419,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                     || SharingStateManager.shared.preventNotchClose
                                     || OmniaManager.shared.isComposing
                                     || ProtonPassManager.shared.isKeepingNotchOpen
+                                    || MaccyManager.shared.notchState.isKeepingNotchOpen
                                     || self?.coordinator.currentView == .protonPass
+                                    || self?.coordinator.currentView == .clipboard
                                 if !shouldPrevent {
                                     viewModel.close()
                                 }
@@ -465,6 +467,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.coordinator.currentView = .omnia
                     viewModel.open()
                     self.setNotchWindowsAllowKeyInput(true, makeKey: false, resignKey: false)
+                }
+            }
+        }
+
+        KeyboardShortcuts.onKeyDown(for: .clipboardHistoryPanel) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, Defaults[.enableMaccyClipboard] else { return }
+
+                let mouseLocation = NSEvent.mouseLocation
+                var viewModel = self.vm
+
+                if Defaults[.showOnAllDisplays] {
+                    for screen in NSScreen.screens {
+                        if screen.frame.contains(mouseLocation),
+                           let uuid = screen.displayUUID,
+                           let screenViewModel = self.viewModels[uuid] {
+                            viewModel = screenViewModel
+                            break
+                        }
+                    }
+                }
+
+                self.closeNotchTask?.cancel()
+                self.closeNotchTask = nil
+
+                if viewModel.notchState == .open && self.coordinator.currentView == .clipboard {
+                    viewModel.close()
+                } else {
+                    self.coordinator.currentView = .clipboard
+                    viewModel.open()
+                    self.setNotchWindowsAllowKeyInput(true, makeKey: true, resignKey: false)
+                    NotificationCenter.default.post(name: .maccyFocusSearch, object: nil)
                 }
             }
         }

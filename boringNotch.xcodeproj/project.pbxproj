@@ -165,6 +165,10 @@
 		A30000062F00000100AA0001 /* ProtonPassManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000052F00000100AA0001 /* ProtonPassManager.swift */; };
 		A30000082F00000100AA0001 /* ProtonPassComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000072F00000100AA0001 /* ProtonPassComponents.swift */; };
 		A300000A2F00000100AA0001 /* ProtonPassView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000092F00000100AA0001 /* ProtonPassView.swift */; };
+		A50000022F00000100AA0001 /* MaccyModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000012F00000100AA0001 /* MaccyModels.swift */; };
+		A50000042F00000100AA0001 /* MaccySQLiteReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000032F00000100AA0001 /* MaccySQLiteReader.swift */; };
+		A50000062F00000100AA0001 /* MaccyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000052F00000100AA0001 /* MaccyManager.swift */; };
+		A50000082F00000100AA0001 /* MaccyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000072F00000100AA0001 /* MaccyView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -353,6 +357,10 @@
 		A30000052F00000100AA0001 /* ProtonPassManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassManager.swift; sourceTree = "<group>"; };
 		A30000072F00000100AA0001 /* ProtonPassComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassComponents.swift; sourceTree = "<group>"; };
 		A30000092F00000100AA0001 /* ProtonPassView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonPassView.swift; sourceTree = "<group>"; };
+		A50000012F00000100AA0001 /* MaccyModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaccyModels.swift; sourceTree = "<group>"; };
+		A50000032F00000100AA0001 /* MaccySQLiteReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaccySQLiteReader.swift; sourceTree = "<group>"; };
+		A50000052F00000100AA0001 /* MaccyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaccyManager.swift; sourceTree = "<group>"; };
+		A50000072F00000100AA0001 /* MaccyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaccyView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -535,6 +543,7 @@
 				A10000092F00000100AA0001 /* AIUsage */,
 				A20000132F00000100AA0001 /* Omnia */,
 				A300000B2F00000100AA0001 /* ProtonPass */,
+				A50000092F00000100AA0001 /* Maccy */,
 				14C08BB72C8DE49E000F8AA0 /* Calendar */,
 				9A987A042C73CA66005CA465 /* Shelf */,
 				149E0B982C737D26006418B1 /* Webcam */,
@@ -576,6 +585,8 @@
 				A20000092F00000100AA0001 /* OmniaManager.swift */,
 				A30000032F00000100AA0001 /* ProtonPassCLIService.swift */,
 				A30000052F00000100AA0001 /* ProtonPassManager.swift */,
+				A50000032F00000100AA0001 /* MaccySQLiteReader.swift */,
+				A50000052F00000100AA0001 /* MaccyManager.swift */,
 			);
 			path = managers;
 			sourceTree = "<group>";
@@ -615,6 +626,14 @@
 				A30000092F00000100AA0001 /* ProtonPassView.swift */,
 			);
 			path = ProtonPass;
+			sourceTree = "<group>";
+		};
+		A50000092F00000100AA0001 /* Maccy */ = {
+			isa = PBXGroup;
+			children = (
+				A50000072F00000100AA0001 /* MaccyView.swift */,
+			);
+			path = Maccy;
 			sourceTree = "<group>";
 		};
 		14C08BB72C8DE49E000F8AA0 /* Calendar */ = {
@@ -724,6 +743,7 @@
 				A10000012F00000100AA0001 /* AIUsageModels.swift */,
 				A20000012F00000100AA0001 /* OmniaModels.swift */,
 				A30000012F00000100AA0001 /* ProtonPassModels.swift */,
+				A50000012F00000100AA0001 /* MaccyModels.swift */,
 			);
 			path = models;
 			sourceTree = "<group>";
@@ -1107,6 +1127,10 @@
 				A30000062F00000100AA0001 /* ProtonPassManager.swift in Sources */,
 				A30000082F00000100AA0001 /* ProtonPassComponents.swift in Sources */,
 				A300000A2F00000100AA0001 /* ProtonPassView.swift in Sources */,
+				A50000022F00000100AA0001 /* MaccyModels.swift in Sources */,
+				A50000042F00000100AA0001 /* MaccySQLiteReader.swift in Sources */,
+				A50000062F00000100AA0001 /* MaccyManager.swift in Sources */,
+				A50000082F00000100AA0001 /* MaccyView.swift in Sources */,
 				B10348D92C74E56000475897 /* ConditionalModifier.swift in Sources */,
 				118D1FD12E98FF5F00A2FF63 /* SharingStateManager.swift in Sources */,
 				14D570C22C5EAFBF0011E668 /* EmptyState.swift in Sources */,

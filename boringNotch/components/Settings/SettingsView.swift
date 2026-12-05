@@ -46,6 +46,9 @@ struct SettingsView: View {
                 NavigationLink(value: "Shelf") {
                     Label("Shelf", systemImage: "books.vertical")
                 }
+                NavigationLink(value: "Clipboard") {
+                    Label("Maccy", systemImage: "doc.on.clipboard")
+                }
                 NavigationLink(value: "AIUsage") {
                     Label("AI Usage", systemImage: "chart.bar.fill")
                 }
@@ -93,6 +96,8 @@ struct SettingsView: View {
                     Charge()
                 case "Shelf":
                     Shelf()
+                case "Clipboard":
+                    MaccySettings()
                 case "AIUsage":
                     AIUsageSettings()
                 case "omnia":
@@ -1939,6 +1944,7 @@ struct Shortcuts: View {
             }
             Section {
                 KeyboardShortcuts.Recorder("Toggle Notch Open:", name: .toggleNotchOpen)
+                KeyboardShortcuts.Recorder("Open Maccy Clipboard:", name: .clipboardHistoryPanel)
                 KeyboardShortcuts.Recorder("Open AI Usage:", name: .openAIUsage)
                 KeyboardShortcuts.Recorder("Open omnia in Notch:", name: .openOmniaNotch)
                 KeyboardShortcuts.Recorder("Open Proton Pass:", name: .openProtonPass)
@@ -2728,6 +2734,103 @@ struct ProtonPassSettings: View {
         guard !code.isEmpty else { return }
         unlockCode = ""
         manager.unlockSession(code: code)
+    }
+}
+
+struct MaccySettings: View {
+    @ObservedObject var manager = MaccyManager.shared
+    @Default(.enableMaccyClipboard) var enableMaccyClipboard
+    @Default(.maccyCustomDatabasePath) var customDatabasePath
+    @Default(.maccyMaxItems) var maxItems
+    @Default(.maccyPasteOnSelect) var pasteOnSelect
+    @Default(.maccyCloseOnCopy) var closeOnCopy
+
+    var body: some View {
+        Form {
+            Section {
+                Defaults.Toggle(key: .enableMaccyClipboard) {
+                    Text("Show Maccy tab in the notch")
+                }
+
+                Defaults.Toggle(key: .maccyCloseOnCopy) {
+                    Text("Close notch after copying an item")
+                }
+
+                Defaults.Toggle(key: .maccyPasteOnSelect) {
+                    Text("Paste automatically after copying (requires Accessibility)")
+                }
+
+                Picker("History items to load", selection: $maxItems) {
+                    Text("50").tag(50)
+                    Text("100").tag(100)
+                    Text("150").tag(150)
+                    Text("250").tag(250)
+                    Text("500").tag(500)
+                }
+            } header: {
+                Text("General")
+            }
+
+            Section {
+                HStack {
+                    Text("Detected source")
+                    Spacer()
+                    Text(manager.detectedSource.displayName)
+                        .foregroundStyle(manager.detectedSource == .notFound ? .secondary : .primary)
+                }
+
+                if let path = manager.detectedDatabasePath {
+                    HStack {
+                        Text("Database path")
+                        Spacer()
+                        Text(path)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                TextField(
+                    "Custom Storage.sqlite path (optional)",
+                    text: $customDatabasePath,
+                    prompt: Text("~/Library/Containers/org.p0deje.Maccy/Data/Library/Application Support/Maccy/Storage.sqlite")
+                )
+                .textFieldStyle(.roundedBorder)
+
+                HStack {
+                    Button("Locate Storage.sqlite…") {
+                        manager.pickCustomDatabase()
+                    }
+                    Button("Refresh Now") {
+                        manager.refresh(force: true)
+                    }
+                    if manager.permissionDeniedPath != nil {
+                        Button("Open Full Disk Access") {
+                            manager.openFullDiskAccessSettings()
+                        }
+                    }
+                    Spacer()
+                }
+            } header: {
+                Text("Maccy Database")
+            } footer: {
+                Text("Reads Maccy's SQLite database in read-only mode (supports both Mac App Store and direct/Homebrew installs).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                KeyboardShortcuts.Recorder("Open Maccy Clipboard:", name: .clipboardHistoryPanel)
+            } header: {
+                Text("Keyboard Shortcut")
+            }
+        }
+        .accentColor(.effectiveAccent)
+        .navigationTitle("Maccy")
+        .onAppear {
+            manager.refresh(force: true)
+        }
     }
 }
 

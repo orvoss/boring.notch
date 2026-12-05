@@ -315,6 +315,13 @@ extension Defaults.Keys {
     static let protonPassKeepOpenSeconds = Key<Int>("protonPassKeepOpenSeconds", default: 60)
     static let protonPassRecentItemIDs = Key<[String]>("protonPassRecentItemIDs", default: [])
 
+    // MARK: Maccy Clipboard
+    static let enableMaccyClipboard = Key<Bool>("enableMaccyClipboard", default: true)
+    static let maccyCustomDatabasePath = Key<String>("maccyCustomDatabasePath", default: "")
+    static let maccyMaxItems = Key<Int>("maccyMaxItems", default: 150)
+    static let maccyPasteOnSelect = Key<Bool>("maccyPasteOnSelect", default: false)
+    static let maccyCloseOnCopy = Key<Bool>("maccyCloseOnCopy", default: true)
+
     // MARK: Fork & Upstream Updates
     static let enableForkAutoUpdates = Key<Bool>("enableForkAutoUpdates", default: true)
     static let enableUpstreamUpdateCheck = Key<Bool>("enableUpstreamUpdateCheck", default: true)

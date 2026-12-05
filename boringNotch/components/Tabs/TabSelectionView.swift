@@ -19,6 +19,7 @@ struct TabSelectionView: View {
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     @ObservedObject var omniaManager = OmniaManager.shared
     @Default(.boringShelf) var boringShelf
+    @Default(.enableMaccyClipboard) var enableMaccyClipboard
     @Default(.enableAIUsage) var enableAIUsage
     @Default(.enableOmnia) var enableOmnia
     @Default(.enableProtonPass) var enableProtonPass
@@ -28,6 +29,9 @@ struct TabSelectionView: View {
         var result = [TabModel(id: .home, label: "Home", icon: "house.fill", view: .home)]
         if boringShelf {
             result.append(TabModel(id: .shelf, label: "Shelf", icon: "tray.fill", view: .shelf))
+        }
+        if enableMaccyClipboard {
+            result.append(TabModel(id: .clipboard, label: "Maccy", icon: "doc.on.clipboard.fill", view: .clipboard))
         }
         if enableAIUsage {
             result.append(TabModel(id: .aiUsage, label: "AI", icon: "chart.bar.fill", view: .aiUsage))

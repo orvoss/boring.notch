@@ -22,6 +22,7 @@ struct ContentView: View {
     @ObservedObject var aiUsageState = AIUsageManager.shared.closedNotchState
     @ObservedObject var omniaState = OmniaManager.shared.closedNotchState
     @ObservedObject var protonPassState = ProtonPassManager.shared.notchState
+    @ObservedObject var maccyState = MaccyManager.shared.notchState
     @State private var hoverTask: Task<Void, Never>?
     @State private var isHovering: Bool = false
     @State private var anyDropDebounceTask: Task<Void, Never>?
@@ -124,7 +125,7 @@ struct ContentView: View {
         switch coordinator.currentView {
         case .omnia:
             return maxOpenNotchHeight
-        case .protonPass:
+        case .protonPass, .clipboard:
             return min(maxOpenNotchHeight, 288)
         case .aiUsage:
             let providers = aiUsageState.visibleProviders
@@ -145,6 +146,7 @@ struct ContentView: View {
             || SharingStateManager.shared.preventNotchClose
             || omniaState.isKeepingNotchOpen
             || protonPassState.isKeepingNotchOpen
+            || maccyState.isKeepingNotchOpen
     }
 
     private var computedChinWidth: CGFloat {
@@ -475,6 +477,8 @@ struct ContentView: View {
                         NotchHomeView(albumArtNamespace: albumArtNamespace)
                     case .shelf:
                         ShelfView()
+                    case .clipboard:
+                        MaccyView()
                     case .aiUsage:
                         AIUsageView()
                     case .omnia:
@@ -705,8 +709,9 @@ struct ContentView: View {
         if vm.notchState == .open && coordinator.currentView == .protonPass {
             return
         }
-        let allow = (vm.notchState == .open && coordinator.currentView == .omnia)
+        let allow = (vm.notchState == .open && (coordinator.currentView == .omnia || coordinator.currentView == .clipboard))
             || omniaState.isKeepingNotchOpen
+            || maccyState.isKeepingNotchOpen
         NotificationCenter.default.post(
             name: .omniaKeyInputChanged,
             object: nil,
