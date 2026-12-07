@@ -23,6 +23,7 @@ struct ContentView: View {
     @ObservedObject var omniaState = OmniaManager.shared.closedNotchState
     @ObservedObject var protonPassState = ProtonPassManager.shared.notchState
     @ObservedObject var maccyState = MaccyManager.shared.notchState
+    @ObservedObject var orviosState = OrviosManager.shared.notchState
     @State private var hoverTask: Task<Void, Never>?
     @State private var isHovering: Bool = false
     @State private var anyDropDebounceTask: Task<Void, Never>?
@@ -80,6 +81,7 @@ struct ContentView: View {
             showPowerStatusNotifications: Defaults[.showPowerStatusNotifications],
             sneakPeekState: coordinator.sneakPeek,
             inlineHUD: Defaults[.inlineHUD],
+            orviosHasActiveHUDToast: Defaults[.enableOrviosIntegration] && Defaults[.showOrviosHUDToasts] && orviosState.activeHUDToast != nil,
             omniaShouldShowCall: omniaState.shouldShowCall,
             omniaHasActiveCall: omniaState.activeCallAlert != nil,
             omniaShouldShowSneakPeek: omniaState.shouldShowSneakPeek,
@@ -95,6 +97,10 @@ struct ContentView: View {
             omniaUnreadCount: omniaState.unreadCount,
             idleAnimation: effectiveIdleAnimation
         )
+    }
+
+    private var isShowingClosedOrviosToast: Bool {
+        resolvedClosedNotchView == .orviosToast
     }
 
     private var isShowingClosedOmniaCall: Bool {
@@ -141,6 +147,7 @@ struct ContentView: View {
     private var shouldPreventAutoClose: Bool {
         vm.isBatteryPopoverActive
             || vm.isUpdatePopoverActive
+            || vm.isOrviosPopoverActive
             || vm.isOmniaPopoverActive
             || vm.isSearchFieldActive
             || SharingStateManager.shared.preventNotchClose
@@ -155,6 +162,8 @@ struct ContentView: View {
         switch resolvedClosedNotchView {
         case .batteryNotification:
             chinWidth = 640
+        case .orviosToast:
+            chinWidth = max(chinWidth, 340)
         case .omniaCall:
             chinWidth += 68
         case .omniaSneakPeek:
@@ -233,6 +242,10 @@ struct ContentView: View {
                         handleHover(hovering)
                     }
                     .onTapGesture {
+                        if isShowingClosedOrviosToast {
+                            OrviosManager.shared.dismissHUDToast()
+                            return
+                        }
                         if isShowingClosedOmniaSneakPeek, let peek = omniaState.activeSneakPeek {
                             openOmniaChat(peek.roomID)
                             return
@@ -391,6 +404,17 @@ struct ContentView: View {
                         case .inlineHUD:
                             InlineHUD(type: $coordinator.sneakPeek.type, value: $coordinator.sneakPeek.value, icon: $coordinator.sneakPeek.icon, hoverAnimation: $isHovering, gestureProgress: $gestureProgress)
                                 .transition(.opacity)
+                        case .orviosToast:
+                            if let toast = orviosState.activeHUDToast {
+                                OrviosClosedNotchHUDView(
+                                    event: toast,
+                                    closedNotchWidth: vm.closedNotchSize.width,
+                                    closedNotchHeight: vm.effectiveClosedNotchHeight
+                                )
+                                .transition(.opacity)
+                            } else {
+                                Rectangle().fill(.clear).frame(width: vm.closedNotchSize.width - 20, height: vm.effectiveClosedNotchHeight)
+                            }
                         case .omniaCall:
                             if let callAlert = omniaState.activeCallAlert {
                                 OmniaClosedCallView(alert: callAlert)
@@ -674,6 +698,9 @@ struct ContentView: View {
         if newState == .closed && omniaState.isKeepingNotchOpen {
             OmniaManager.shared.endComposing()
         }
+        if newState == .open {
+            OrviosManager.shared.dismissHUDToast()
+        }
         if newState == .open && coordinator.currentView == .aiUsage {
             AIUsageManager.shared.refreshIfStale(tabOpening: true)
         }
@@ -831,6 +858,7 @@ enum ClosedNotchResolvedView: Equatable {
     case none
     case batteryNotification
     case inlineHUD
+    case orviosToast
     case omniaCall
     case omniaSneakPeek
     case music
@@ -848,6 +876,7 @@ enum ClosedNotchResolvedView: Equatable {
         showPowerStatusNotifications: Bool,
         sneakPeekState: sneakPeek,
         inlineHUD: Bool,
+        orviosHasActiveHUDToast: Bool = false,
         omniaShouldShowCall: Bool,
         omniaHasActiveCall: Bool,
         omniaShouldShowSneakPeek: Bool,
@@ -871,6 +900,10 @@ enum ClosedNotchResolvedView: Equatable {
 
         if sneakPeekState.show && inlineHUD && sneakPeekState.type != .music && sneakPeekState.type != .battery {
             return .inlineHUD
+        }
+
+        if orviosHasActiveHUDToast {
+            return .orviosToast
         }
 
         guard !hideOnClosed else { return .none }
@@ -950,15 +983,27 @@ enum ClosedNotchResolvedView: Equatable {
 
 private struct BatteryNotificationClosedNotchView: View {
     @ObservedObject var batteryModel = BatteryStatusViewModel.shared
+    @ObservedObject var orviosManager = OrviosManager.shared
     let closedNotchWidth: CGFloat
     let closedNotchHeight: CGFloat
+
+    private var resolvedStatusText: String {
+        if let override = orviosManager.activeBatteryLimit?.closedNotchBatteryStatusOverride(
+            isPluggedIn: batteryModel.isPluggedIn,
+            isCharging: batteryModel.isCharging
+        ) {
+            return override
+        }
+        return batteryModel.statusText
+    }
 
     var body: some View {
         HStack(spacing: 0) {
             HStack {
-                Text(batteryModel.statusText)
+                Text(resolvedStatusText)
                     .font(.subheadline)
                     .foregroundStyle(.white)
+                    .lineLimit(1)
             }
 
             Rectangle()

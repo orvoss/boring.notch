@@ -322,6 +322,12 @@ extension Defaults.Keys {
     static let maccyPasteOnSelect = Key<Bool>("maccyPasteOnSelect", default: false)
     static let maccyCloseOnCopy = Key<Bool>("maccyCloseOnCopy", default: true)
 
+    // MARK: orvios Integration
+    static let enableOrviosIntegration = Key<Bool>("enableOrviosIntegration", default: true)
+    static let showOrviosInHeader = Key<Bool>("showOrviosInHeader", default: true)
+    static let showOrviosInBatteryPopover = Key<Bool>("showOrviosInBatteryPopover", default: true)
+    static let showOrviosHUDToasts = Key<Bool>("showOrviosHUDToasts", default: true)
+
     // MARK: Fork & Upstream Updates
     static let enableForkAutoUpdates = Key<Bool>("enableForkAutoUpdates", default: true)
     static let enableUpstreamUpdateCheck = Key<Bool>("enableUpstreamUpdateCheck", default: true)

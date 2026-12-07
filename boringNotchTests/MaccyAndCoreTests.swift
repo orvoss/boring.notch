@@ -32,6 +32,9 @@ struct MaccyAndCoreTestRunner {
         run("OmniaVerificationCodes extracts valid 2FA codes and rejects promos") {
             try testOmniaVerificationCodes()
         }
+        run("OrviosModels decodes snapshots, encodes commands, and formats battery alerts") {
+            try testOrviosBridgeModels()
+        }
 
         print("\nSummary: \(passed) passed, \(failed) failed")
         if failed > 0 {
@@ -237,5 +240,99 @@ struct MaccyAndCoreTestRunner {
         try expect(OmniaVerificationCodes.code(in: "Login code: 123-456") == "123456", "Expected 123456")
         try expect(OmniaVerificationCodes.code(in: "Use promo code 502026 for 20% off!") == nil, "Promo code should be rejected")
         try expect(OmniaVerificationCodes.code(in: "Just a normal message with 2026 in it") == nil, "Plain year should be rejected")
+    }
+
+    private static func testOrviosBridgeModels() throws {
+        let battery = OrviosBridgeBatteryState(
+            hasBattery: true,
+            isEnabled: true,
+            levelPercent: 80,
+            limitPercent: 80,
+            resumeThresholdPercent: 75,
+            isPluggedIn: true,
+            isCharging: false,
+            isTopUpActive: false,
+            isHelperInstalled: true,
+            helperNeedsUpdate: false,
+            isBusyWithHelper: false,
+            isFirmwareBlocked: false,
+            enforcesHardwareTarget: true,
+            backendDisplayName: "macOS PowerUI",
+            phase: .holdingAtLimit,
+            statusLine: "80% · Holding at 80% on AC",
+            lastErrorMessage: nil
+        )
+
+        try expect(battery.isReadyToControl, "Expected battery to be ready to control")
+        try expect(battery.shortStatusBadge == "Holding 80%", "Expected Holding 80% badge")
+        try expect(
+            battery.closedNotchBatteryStatusOverride(isPluggedIn: true, isCharging: false) == "Holding at 80%",
+            "Expected Holding at 80% closed-notch override"
+        )
+        try expect(
+            battery.closedNotchBatteryStatusOverride(isPluggedIn: false, isCharging: false) == nil,
+            "Should not override battery status when unplugged"
+        )
+
+        var topUpBattery = battery
+        topUpBattery.isTopUpActive = true
+        topUpBattery.phase = .topUpOverride
+        try expect(topUpBattery.shortStatusBadge == "Top up 100%", "Expected Top up 100% badge")
+        try expect(
+            topUpBattery.closedNotchBatteryStatusOverride(isPluggedIn: true, isCharging: true) == "Topping up to 100%",
+            "Expected Topping up to 100% override"
+        )
+
+        let snapshot = OrviosBridgeSnapshot(
+            schemaVersion: OrviosBridgeConstants.schemaVersion,
+            pid: 9876,
+            isRunning: true,
+            updatedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            appVersion: "0.1.0",
+            needsAttention: false,
+            activeUtilitiesCount: 3,
+            hasUpdate: false,
+            updateShortSha: nil,
+            utilities: [
+                OrviosBridgeUtilitySummary(
+                    id: "mouse-fix",
+                    name: "Mouse Fix",
+                    shortName: "Mouse",
+                    symbolName: "computermouse",
+                    isEnabled: true,
+                    health: .active,
+                    healthLabel: "Active",
+                    statusText: "Smooth high",
+                    badgeText: nil,
+                    directActionLabel: nil,
+                    canToggle: true,
+                    isBusy: false
+                )
+            ],
+            batteryLimit: battery,
+            speedtest: nil
+        )
+
+        let encoded = try OrviosBridgeCodec.encodeToString(snapshot)
+        let decoded = try OrviosBridgeCodec.decode(OrviosBridgeSnapshot.self, from: encoded)
+        try expect(decoded == snapshot, "Expected snapshot round-trip equality")
+
+        let command = OrviosBridgeCommand(action: .batterySetLimit, utilityID: "battery-charge-limit", limitPercent: 75)
+        let commandJSON = try OrviosBridgeCodec.encodeToString(command)
+        let decodedCommand = try OrviosBridgeCodec.decode(OrviosBridgeCommand.self, from: commandJSON)
+        try expect(decodedCommand == command, "Expected command round-trip equality")
+
+        let hudEvent = OrviosBridgeHUDEvent(
+            id: "evt-1",
+            utilityID: "force-click-middle-click",
+            title: "Force Click",
+            subtitle: "On",
+            symbolName: "hand.tap",
+            accent: .green,
+            duration: 2.0
+        )
+        let hudJSON = try OrviosBridgeCodec.encodeToString(hudEvent)
+        let decodedHUD = try OrviosBridgeCodec.decode(OrviosBridgeHUDEvent.self, from: hudJSON)
+        try expect(decodedHUD == hudEvent, "Expected HUD event round-trip equality")
     }
 }

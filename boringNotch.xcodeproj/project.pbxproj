@@ -169,6 +169,10 @@
 		A50000042F00000100AA0001 /* MaccySQLiteReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000032F00000100AA0001 /* MaccySQLiteReader.swift */; };
 		A50000062F00000100AA0001 /* MaccyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000052F00000100AA0001 /* MaccyManager.swift */; };
 		A50000082F00000100AA0001 /* MaccyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000072F00000100AA0001 /* MaccyView.swift */; };
+		A60000022F00000100AA0001 /* OrviosModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000012F00000100AA0001 /* OrviosModels.swift */; };
+		A60000042F00000100AA0001 /* OrviosManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000032F00000100AA0001 /* OrviosManager.swift */; };
+		A60000062F00000100AA0001 /* OrviosHeaderPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000052F00000100AA0001 /* OrviosHeaderPopoverView.swift */; };
+		A60000082F00000100AA0001 /* OrviosClosedNotchHUDView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000072F00000100AA0001 /* OrviosClosedNotchHUDView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -361,6 +365,10 @@
 		A50000032F00000100AA0001 /* MaccySQLiteReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaccySQLiteReader.swift; sourceTree = "<group>"; };
 		A50000052F00000100AA0001 /* MaccyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaccyManager.swift; sourceTree = "<group>"; };
 		A50000072F00000100AA0001 /* MaccyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaccyView.swift; sourceTree = "<group>"; };
+		A60000012F00000100AA0001 /* OrviosModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrviosModels.swift; sourceTree = "<group>"; };
+		A60000032F00000100AA0001 /* OrviosManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrviosManager.swift; sourceTree = "<group>"; };
+		A60000052F00000100AA0001 /* OrviosHeaderPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrviosHeaderPopoverView.swift; sourceTree = "<group>"; };
+		A60000072F00000100AA0001 /* OrviosClosedNotchHUDView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrviosClosedNotchHUDView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -544,6 +552,7 @@
 				A20000132F00000100AA0001 /* Omnia */,
 				A300000B2F00000100AA0001 /* ProtonPass */,
 				A50000092F00000100AA0001 /* Maccy */,
+				A60000092F00000100AA0001 /* Orvios */,
 				14C08BB72C8DE49E000F8AA0 /* Calendar */,
 				9A987A042C73CA66005CA465 /* Shelf */,
 				149E0B982C737D26006418B1 /* Webcam */,
@@ -587,6 +596,7 @@
 				A30000052F00000100AA0001 /* ProtonPassManager.swift */,
 				A50000032F00000100AA0001 /* MaccySQLiteReader.swift */,
 				A50000052F00000100AA0001 /* MaccyManager.swift */,
+				A60000032F00000100AA0001 /* OrviosManager.swift */,
 			);
 			path = managers;
 			sourceTree = "<group>";
@@ -634,6 +644,15 @@
 				A50000072F00000100AA0001 /* MaccyView.swift */,
 			);
 			path = Maccy;
+			sourceTree = "<group>";
+		};
+		A60000092F00000100AA0001 /* Orvios */ = {
+			isa = PBXGroup;
+			children = (
+				A60000052F00000100AA0001 /* OrviosHeaderPopoverView.swift */,
+				A60000072F00000100AA0001 /* OrviosClosedNotchHUDView.swift */,
+			);
+			path = Orvios;
 			sourceTree = "<group>";
 		};
 		14C08BB72C8DE49E000F8AA0 /* Calendar */ = {
@@ -744,6 +763,7 @@
 				A20000012F00000100AA0001 /* OmniaModels.swift */,
 				A30000012F00000100AA0001 /* ProtonPassModels.swift */,
 				A50000012F00000100AA0001 /* MaccyModels.swift */,
+				A60000012F00000100AA0001 /* OrviosModels.swift */,
 			);
 			path = models;
 			sourceTree = "<group>";
@@ -1131,6 +1151,10 @@
 				A50000042F00000100AA0001 /* MaccySQLiteReader.swift in Sources */,
 				A50000062F00000100AA0001 /* MaccyManager.swift in Sources */,
 				A50000082F00000100AA0001 /* MaccyView.swift in Sources */,
+				A60000022F00000100AA0001 /* OrviosModels.swift in Sources */,
+				A60000042F00000100AA0001 /* OrviosManager.swift in Sources */,
+				A60000062F00000100AA0001 /* OrviosHeaderPopoverView.swift in Sources */,
+				A60000082F00000100AA0001 /* OrviosClosedNotchHUDView.swift in Sources */,
 				B10348D92C74E56000475897 /* ConditionalModifier.swift in Sources */,
 				118D1FD12E98FF5F00A2FF63 /* SharingStateManager.swift in Sources */,
 				14D570C22C5EAFBF0011E668 /* EmptyState.swift in Sources */,

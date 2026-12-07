@@ -14,9 +14,11 @@ struct BoringHeader: View {
     @ObservedObject var coordinator = BoringViewCoordinator.shared
     @ObservedObject var upstreamManager = UpstreamUpdateManager.shared
     @ObservedObject var forkUpdater = ForkUpdateManager.shared
+    @ObservedObject var orviosState = OrviosManager.shared.notchState
     @StateObject var tvm = ShelfStateViewModel.shared
     @State private var showUpstreamPopover = false
     @State private var showForkUpdatePopover = false
+    @State private var showOrviosPopover = false
     @State private var copiedMergePrompt = false
     var body: some View {
         HStack(spacing: 0) {
@@ -249,6 +251,45 @@ struct BoringHeader: View {
                             }
                             .onChange(of: showUpstreamPopover) { _, isPresented in
                                 vm.isUpdatePopoverActive = isPresented || showForkUpdatePopover
+                            }
+                        }
+                        if Defaults[.enableOrviosIntegration] && Defaults[.showOrviosInHeader] && orviosState.isConnected {
+                            Button(action: {
+                                showOrviosPopover.toggle()
+                            }) {
+                                Capsule()
+                                    .fill(.black)
+                                    .frame(width: 30, height: 30)
+                                    .overlay {
+                                        ZStack(alignment: .bottomTrailing) {
+                                            if orviosState.isSpeedtestRunning {
+                                                ProgressView()
+                                                    .controlSize(.mini)
+                                                    .scaleEffect(0.7)
+                                            } else {
+                                                Image(systemName: showOrviosPopover ? "square.grid.2x2.fill" : "square.grid.2x2")
+                                                    .foregroundColor(.white)
+                                                    .imageScale(.medium)
+                                            }
+
+                                            if orviosState.needsAttention || orviosState.hasUpdate {
+                                                Circle()
+                                                    .fill(orviosState.needsAttention ? Color.orange : Color(red: 0.45, green: 0.85, blue: 0.62))
+                                                    .frame(width: 6, height: 6)
+                                                    .offset(x: 4, y: 4)
+                                            }
+                                        }
+                                    }
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                            .help("orvios utilities")
+                            .popover(isPresented: $showOrviosPopover, arrowEdge: .bottom) {
+                                OrviosHeaderPopoverView(onDismiss: {
+                                    showOrviosPopover = false
+                                })
+                            }
+                            .onChange(of: showOrviosPopover) { _, isPresented in
+                                vm.isOrviosPopoverActive = isPresented
                             }
                         }
                         if Defaults[.settingsIconInNotch] {

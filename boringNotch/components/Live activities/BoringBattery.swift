@@ -10,6 +10,8 @@ struct BatteryView: View {
     var isInLowPowerMode: Bool
     var batteryWidth: CGFloat = 26
     var isForNotification: Bool
+    var chargeLimitPercent: Int? = nil
+    var isToppingUp: Bool = false
 
     var icon: String = "battery.0"
 
@@ -28,7 +30,9 @@ struct BatteryView: View {
 
     /// Determines the color of the battery based on its status.
     var batteryColor: Color {
-        if isInLowPowerMode {
+        if isToppingUp && isPluggedIn {
+            return Color(red: 0.35, green: 0.68, blue: 1.0)
+        } else if isInLowPowerMode {
             return .yellow
         } else if levelBattery <= 20 && !isCharging && !isPluggedIn {
             return .red
@@ -58,6 +62,14 @@ struct BatteryView: View {
                     height: (batteryWidth - 2.75) - 18
                 )
                 .padding(.leading, 2)
+
+            if let limit = chargeLimitPercent, limit >= 50, limit < 100, !isToppingUp {
+                let tickX = 2 + (CGFloat(limit) / 100.0) * (batteryWidth - 6)
+                Rectangle()
+                    .fill(Color.white.opacity(0.85))
+                    .frame(width: 1.25, height: max(4, (batteryWidth - 2.75) - 16))
+                    .offset(x: tickX)
+            }
 
             if iconStatus != "" && (isForNotification || Defaults[.showPowerStatusIcons]) {
                 ZStack {
@@ -96,9 +108,14 @@ struct BatteryMenuView: View {
     var onDismiss: () -> Void
 
     @Environment(\.openURL) private var openURL
+    @ObservedObject var orviosManager = OrviosManager.shared
+    @State private var sliderLimit: Double = 80
+    @State private var isDraggingLimit: Bool = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let orviosBattery = orviosManager.activeBatteryLimit
+
+        VStack(alignment: .leading, spacing: 14) {
 
             HStack {
                 Text("Battery Status")
@@ -108,6 +125,7 @@ struct BatteryMenuView: View {
                 Text("\(Int(levelBattery))%")
                     .font(.headline)
                     .fontWeight(.semibold)
+                    .monospacedDigit()
             }
             
             VStack(alignment: .leading, spacing: 8) {
@@ -134,28 +152,192 @@ struct BatteryMenuView: View {
                         .font(.subheadline)
                         .fontWeight(.regular)
                 }
-                if !isCharging && isPluggedIn && levelBattery >= 80 {
+                if orviosBattery == nil && !isCharging && isPluggedIn && levelBattery >= 80 {
                     Label("Charging on Hold: Desktop Mode", systemImage: "desktopcomputer")
                         .font(.subheadline)
                         .fontWeight(.regular)
                 }
-                    
             }
-            .padding(.vertical, 8)
+            .padding(.vertical, 4)
 
-            Divider().background(Color.white)
-
-            Button(action: openBatteryPreferences) {
-                Label("Battery Settings", systemImage: "gearshape")
-                    .fontWeight(.regular)
+            if let orviosBattery {
+                Divider().opacity(0.35)
+                orviosChargeLimitSection(orviosBattery)
             }
-            .frame(maxWidth: .infinity)
-            .buttonStyle(.plain)
-            .padding(.vertical, 8)
+
+            Divider().opacity(0.35)
+
+            HStack(spacing: 10) {
+                Button(action: openBatteryPreferences) {
+                    Label("Battery Settings", systemImage: "gearshape")
+                        .font(.system(size: 12, weight: .regular))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if orviosBattery != nil {
+                    Button {
+                        orviosManager.openSettings(utilityID: "battery-charge-limit")
+                        onDismiss()
+                    } label: {
+                        Text("orvios…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 4)
         }
         .padding()
-        .frame(width: 280)
+        .frame(width: 292)
         .foregroundColor(.white)
+        .onAppear {
+            if let limit = orviosManager.activeBatteryLimit?.limitPercent {
+                sliderLimit = Double(limit)
+            }
+            orviosManager.refreshState(requestRemoteSync: true)
+        }
+        .onChange(of: orviosManager.activeBatteryLimit?.limitPercent) { _, newLimit in
+            if let newLimit, !isDraggingLimit {
+                sliderLimit = Double(newLimit)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func orviosChargeLimitSection(_ state: OrviosBridgeBatteryState) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Charge Limit")
+                            .font(.system(size: 12.5, weight: .semibold))
+
+                        Text(state.shortStatusBadge)
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(chargeLimitBadgeColor(state))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule()
+                                    .fill(chargeLimitBadgeColor(state).opacity(0.18))
+                            )
+                    }
+
+                    Text("via orvios")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { state.isEnabled },
+                        set: { enabled in
+                            orviosManager.setUtilityEnabled(id: "battery-charge-limit", enabled: enabled)
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+            }
+
+            if state.isEnabled {
+                if state.isFirmwareBlocked {
+                    Text(state.lastErrorMessage ?? "Blocked by macOS firmware.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !state.isHelperInstalled || state.helperNeedsUpdate {
+                    HStack(spacing: 8) {
+                        Text(state.helperNeedsUpdate ? "Battery helper update needed." : "One-time helper setup required.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                        Button(state.isBusyWithHelper ? "Working…" : (state.helperNeedsUpdate ? "Update" : "Set Up")) {
+                            orviosManager.installBatteryHelper()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        .disabled(state.isBusyWithHelper)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack {
+                            Text("Maximum Charge")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(Int(sliderLimit.rounded()))%")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .monospacedDigit()
+                        }
+
+                        Slider(
+                            value: $sliderLimit,
+                            in: Double(OrviosBridgeConstants.minBatteryLimitPercent)...Double(OrviosBridgeConstants.maxBatteryLimitPercent),
+                            step: 1,
+                            onEditingChanged: { editing in
+                                isDraggingLimit = editing
+                                if !editing {
+                                    orviosManager.setBatteryLimit(Int(sliderLimit.rounded()))
+                                }
+                            }
+                        )
+                        .controlSize(.small)
+
+                        HStack(spacing: 5) {
+                            ForEach(OrviosBridgeConstants.batteryPresetLimits, id: \.self) { preset in
+                                let isSelected = Int(sliderLimit.rounded()) == preset
+                                Button {
+                                    sliderLimit = Double(preset)
+                                    orviosManager.setBatteryLimit(preset)
+                                } label: {
+                                    Text("\(preset)%")
+                                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium, design: .rounded))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 3.5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(isSelected ? Color.effectiveAccent.opacity(0.28) : Color.white.opacity(0.08))
+                                        )
+                                        .foregroundStyle(isSelected ? Color.white : Color.white.opacity(0.8))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if isPluggedIn {
+                            Button {
+                                orviosManager.toggleBatteryTopUp()
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: state.isTopUpActive ? "stop.circle.fill" : "bolt.fill")
+                                        .font(.system(size: 10.5))
+                                    Text(state.isTopUpActive ? "Cancel Top Up (Return to \(state.limitPercent)%)" : "Top Up to 100% Once")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func chargeLimitBadgeColor(_ state: OrviosBridgeBatteryState) -> Color {
+        if !state.isEnabled { return .gray }
+        if state.isFirmwareBlocked || !state.isHelperInstalled || state.helperNeedsUpdate { return .orange }
+        if state.isTopUpActive { return Color(red: 0.42, green: 0.72, blue: 1.0) }
+        return Color(red: 0.40, green: 0.86, blue: 0.56)
     }
 
     private func openBatteryPreferences() {
@@ -185,8 +367,15 @@ struct BoringBatteryView: View {
     @State private var hideTask: Task<Void, Never>? = nil
 
     @EnvironmentObject var vm: BoringViewModel
+    @ObservedObject var orviosManager = OrviosManager.shared
 
     var body: some View {
+        let orviosBattery = orviosManager.activeBatteryLimit
+        let activeLimitPercent: Int? = (orviosBattery?.isEnabled == true && orviosBattery?.isReadyToControl == true)
+            ? orviosBattery?.limitPercent
+            : nil
+        let isToppingUp = (orviosBattery?.isEnabled == true && orviosBattery?.isTopUpActive == true)
+
         Button(action: {
             withAnimation {
                 showPopupMenu.toggle()
@@ -204,7 +393,9 @@ struct BoringBatteryView: View {
                     isCharging: isCharging,
                     isInLowPowerMode: isInLowPowerMode,
                     batteryWidth: batteryWidth,
-                    isForNotification: isForNotification
+                    isForNotification: isForNotification,
+                    chargeLimitPercent: activeLimitPercent,
+                    isToppingUp: isToppingUp
                 )
             }
         }

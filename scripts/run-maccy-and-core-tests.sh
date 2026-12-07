@@ -9,6 +9,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 SOURCES=(
     "$ROOT_DIR/boringNotch/models/MaccyModels.swift"
+    "$ROOT_DIR/boringNotch/models/OrviosModels.swift"
     "$ROOT_DIR/boringNotch/managers/MaccySQLiteReader.swift"
     "$ROOT_DIR/boringNotch/managers/OmniaVerificationCodes.swift"
     "$ROOT_DIR/boringNotchTests/MaccyAndCoreTests.swift"

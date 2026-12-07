@@ -62,6 +62,9 @@ struct SettingsView: View {
                 NavigationLink(value: "ProtonPass") {
                     Label("Proton Pass", systemImage: "key.fill")
                 }
+                NavigationLink(value: "orvios") {
+                    Label("orvios", systemImage: "square.grid.2x2")
+                }
                 NavigationLink(value: "Shortcuts") {
                     Label("Shortcuts", systemImage: "keyboard")
                 }
@@ -104,6 +107,8 @@ struct SettingsView: View {
                     OmniaSettings()
                 case "ProtonPass":
                     ProtonPassSettings()
+                case "orvios":
+                    OrviosSettings()
                 case "Shortcuts":
                     Shortcuts()
                 case "Extensions":
@@ -439,6 +444,18 @@ struct Charge: View {
                 }
             } header: {
                 Text("Battery Information")
+            }
+            Section {
+                Defaults.Toggle(key: .showOrviosInBatteryPopover) {
+                    Text("Show orvios Charge Limit controls")
+                }
+                .disabled(!Defaults[.enableOrviosIntegration])
+            } header: {
+                Text("orvios Integration")
+            } footer: {
+                Text("Automatically shows Charge Limit controls, limit marker, and Top Up to 100% inside the battery popover whenever orvios is running.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .onAppear {
@@ -2831,6 +2848,87 @@ struct MaccySettings: View {
         .onAppear {
             manager.refresh(force: true)
         }
+    }
+}
+
+struct OrviosSettings: View {
+    @ObservedObject var orviosManager = OrviosManager.shared
+    @Default(.enableOrviosIntegration) var enableOrviosIntegration
+    @Default(.showOrviosInHeader) var showOrviosInHeader
+    @Default(.showOrviosInBatteryPopover) var showOrviosInBatteryPopover
+    @Default(.showOrviosHUDToasts) var showOrviosHUDToasts
+
+    var body: some View {
+        Form {
+            Section {
+                Defaults.Toggle(key: .enableOrviosIntegration) {
+                    Text("Enable orvios integration")
+                }
+
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(orviosManager.isConnected ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 8, height: 8)
+                    Text(statusLabel)
+                        .foregroundStyle(orviosManager.isConnected ? .primary : .secondary)
+                    Spacer()
+                    if orviosManager.isConnected {
+                        Button("Open orvios Settings…") {
+                            orviosManager.openSettings(utilityID: nil)
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button("Refresh") {
+                            orviosManager.refreshState(requestRemoteSync: true)
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } header: {
+                Text("Connection")
+            } footer: {
+                Text("Automatically activates whenever orvios is running and stays completely hidden when orvios is closed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Defaults.Toggle(key: .showOrviosInBatteryPopover) {
+                    Text("Integrate Charge Limit into Battery popover & alerts")
+                }
+                .disabled(!enableOrviosIntegration)
+
+                Defaults.Toggle(key: .showOrviosInHeader) {
+                    Text("Show quick utility popover in open notch header")
+                }
+                .disabled(!enableOrviosIntegration)
+
+                Defaults.Toggle(key: .showOrviosHUDToasts) {
+                    Text("Show closed-notch HUD toasts for hotkeys & events")
+                }
+                .disabled(!enableOrviosIntegration)
+            } header: {
+                Text("Notch Surfaces")
+            }
+        }
+        .accentColor(.effectiveAccent)
+        .navigationTitle("orvios")
+        .onAppear {
+            orviosManager.refreshState(requestRemoteSync: true)
+        }
+    }
+
+    private var statusLabel: String {
+        if !enableOrviosIntegration {
+            return "Integration disabled"
+        }
+        if orviosManager.isConnected, let snapshot = orviosManager.snapshot {
+            return "Connected to orvios v\(snapshot.appVersion) (\(snapshot.activeUtilitiesCount)/\(snapshot.utilities.count) active)"
+        }
+        if orviosManager.isOrviosRunning {
+            return "orvios running (waiting for sync…)"
+        }
+        return "orvios is not running"
     }
 }
 

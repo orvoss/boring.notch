@@ -79,6 +79,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         MusicManager.shared.destroy()
         MainActor.assumeIsolated {
             OmniaManager.shared.stop()
+            OrviosManager.shared.stop()
         }
         cleanupDragDetectors()
         cleanupWindows()
@@ -414,6 +415,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 guard let viewModel else { return }
                                 let shouldPrevent = viewModel.isBatteryPopoverActive
                                     || viewModel.isUpdatePopoverActive
+                                    || viewModel.isOrviosPopoverActive
                                     || viewModel.isOmniaPopoverActive
                                     || viewModel.isSearchFieldActive
                                     || SharingStateManager.shared.preventNotchClose
@@ -574,6 +576,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         MainActor.assumeIsolated {
             OmniaManager.shared.startIfEnabled()
+            OrviosManager.shared.startIfEnabled()
         }
 
         if !Defaults[.showOnAllDisplays] {
