@@ -40,7 +40,7 @@ struct TabSelectionView: View {
             result.append(TabModel(id: .omnia, label: "omnia", icon: "", view: .omnia))
         }
         if enableProtonPass {
-            result.append(TabModel(id: .protonPass, label: "Pass", icon: "key.fill", view: .protonPass))
+            result.append(TabModel(id: .protonPass, label: "Proton Pass", icon: "key.fill", view: .protonPass))
         }
         return result
     }

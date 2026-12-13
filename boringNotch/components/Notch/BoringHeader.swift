@@ -20,6 +20,8 @@ struct BoringHeader: View {
     @State private var showForkUpdatePopover = false
     @State private var showOrviosPopover = false
     @State private var copiedMergePrompt = false
+    @Default(.enableOrviosIntegration) private var enableOrviosIntegration
+    @Default(.showOrviosInHeader) private var showOrviosInHeader
     var body: some View {
         HStack(spacing: 0) {
             HStack {
@@ -53,15 +55,7 @@ struct BoringHeader: View {
                             Button(action: {
                                 vm.toggleCameraPreview()
                             }) {
-                                Capsule()
-                                    .fill(.black)
-                                    .frame(width: 30, height: 30)
-                                    .overlay {
-                                        Image(systemName: "web.camera")
-                                            .foregroundColor(.white)
-                                            .padding()
-                                            .imageScale(.medium)
-                                    }
+                                HeaderIconButtonLabel(systemName: "web.camera")
                             }
                             .buttonStyle(PlainButtonStyle())
                         }
@@ -253,36 +247,23 @@ struct BoringHeader: View {
                                 vm.isUpdatePopoverActive = isPresented || showForkUpdatePopover
                             }
                         }
-                        if Defaults[.enableOrviosIntegration] && Defaults[.showOrviosInHeader] && orviosState.isConnected {
+                        if enableOrviosIntegration && showOrviosInHeader && orviosState.isConnected {
                             Button(action: {
                                 showOrviosPopover.toggle()
                             }) {
-                                Capsule()
-                                    .fill(.black)
-                                    .frame(width: 30, height: 30)
-                                    .overlay {
-                                        ZStack(alignment: .bottomTrailing) {
-                                            if orviosState.isSpeedtestRunning {
-                                                ProgressView()
-                                                    .controlSize(.mini)
-                                                    .scaleEffect(0.7)
-                                            } else {
-                                                Image(systemName: showOrviosPopover ? "square.grid.2x2.fill" : "square.grid.2x2")
-                                                    .foregroundColor(.white)
-                                                    .imageScale(.medium)
-                                            }
-
-                                            if orviosState.needsAttention || orviosState.hasUpdate {
-                                                Circle()
-                                                    .fill(orviosState.needsAttention ? Color.orange : Color(red: 0.45, green: 0.85, blue: 0.62))
-                                                    .frame(width: 6, height: 6)
-                                                    .offset(x: 4, y: 4)
-                                            }
+                                HeaderIconButtonLabel(systemName: showOrviosPopover ? "square.grid.2x2.fill" : "square.grid.2x2", isBusy: orviosState.isSpeedtestRunning)
+                                    .overlay(alignment: .bottomTrailing) {
+                                        if orviosState.needsAttention || orviosState.hasUpdate {
+                                            Circle()
+                                                .fill(orviosState.needsAttention ? Color.orange : Color(red: 0.45, green: 0.85, blue: 0.62))
+                                                .frame(width: 6, height: 6)
+                                                .offset(x: -5, y: -5)
                                         }
                                     }
                             }
                             .buttonStyle(PlainButtonStyle())
-                            .help("orvios utilities")
+                            .help("orvios utilities (right-click to hide)")
+                            .contextMenu { headerItemsMenu }
                             .popover(isPresented: $showOrviosPopover, arrowEdge: .bottom) {
                                 OrviosHeaderPopoverView(onDismiss: {
                                     showOrviosPopover = false
@@ -299,17 +280,10 @@ struct BoringHeader: View {
                                 }
                                 
                             }) {
-                                Capsule()
-                                    .fill(.black)
-                                    .frame(width: 30, height: 30)
-                                    .overlay {
-                                        Image(systemName: "gear")
-                                            .foregroundColor(.white)
-                                            .padding()
-                                            .imageScale(.medium)
-                                    }
+                                HeaderIconButtonLabel(systemName: "gear")
                             }
                             .buttonStyle(PlainButtonStyle())
+                            .contextMenu { headerItemsMenu }
                         }
                         if Defaults[.showBatteryIndicator] {
                             BoringBatteryView(
@@ -336,6 +310,14 @@ struct BoringHeader: View {
         .environmentObject(vm)
     }
 
+    /// Right-click menu on the header buttons for showing/hiding items without opening Settings.
+    @ViewBuilder
+    private var headerItemsMenu: some View {
+        if enableOrviosIntegration {
+            Toggle("Show orvios in Header", isOn: $showOrviosInHeader)
+        }
+    }
+
     func isHUDType(_ type: SneakContentType) -> Bool {
         switch type {
         case .volume, .brightness, .backlight, .mic:
@@ -343,6 +325,31 @@ struct BoringHeader: View {
         default:
             return false
         }
+    }
+}
+
+/// Round header button face: one glyph size and hit target for every icon on the right.
+struct HeaderIconButtonLabel: View {
+    let systemName: String
+    var isBusy: Bool = false
+
+    var body: some View {
+        Circle()
+            .fill(.black)
+            .frame(width: HeaderIconMetrics.buttonSize, height: HeaderIconMetrics.buttonSize)
+            .overlay {
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.7)
+                } else {
+                    Image(systemName: systemName)
+                        .font(.system(size: HeaderIconMetrics.symbolPointSize, weight: .medium))
+                        .foregroundColor(.white)
+                        .frame(width: HeaderIconMetrics.glyphSize, height: HeaderIconMetrics.glyphSize)
+                }
+            }
+            .contentShape(Circle())
     }
 }
 
