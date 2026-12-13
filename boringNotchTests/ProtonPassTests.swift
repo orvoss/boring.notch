@@ -2185,6 +2185,276 @@ struct ProtonPassTestSuite {
         expectTrue(note.offlinePreviewFields.isEmpty)
     }
 
+    // MARK: - CLI Serialization & Cancellation Safety
+
+    private final class AsyncOutcomeBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var result: Result<Value, Error>?
+
+        func set(_ result: Result<Value, Error>) {
+            lock.lock()
+            self.result = result
+            lock.unlock()
+        }
+
+        func get() -> Result<Value, Error>? {
+            lock.lock()
+            defer { lock.unlock() }
+            return result
+        }
+    }
+
+    private struct SerialFetchTestOutput: Sendable {
+        let fetchResult: ProtonPassVaultFetchResult
+        let email1: String?
+        let email2: String?
+    }
+
+    private struct StringPairTestOutput: Sendable {
+        let first: String?
+        let second: String?
+    }
+
+    private func runAsync<Value: Sendable>(
+        timeoutSeconds: TimeInterval = 10,
+        _ operation: @escaping @Sendable () async throws -> Value
+    ) throws -> Value {
+        let semaphore = DispatchSemaphore(value: 0)
+        let box = AsyncOutcomeBox<Value>()
+        Task.detached {
+            do {
+                box.set(.success(try await operation()))
+            } catch {
+                box.set(.failure(error))
+            }
+            semaphore.signal()
+        }
+        if case .timedOut = semaphore.wait(timeout: .now() + timeoutSeconds) {
+            fail("async test operation timed out")
+            throw ProtonPassTestAbort()
+        }
+        guard let outcome = box.get() else {
+            fail("async test completed without producing an outcome")
+            throw ProtonPassTestAbort()
+        }
+        return try outcome.get()
+    }
+
+    private func writeExecutableScript(_ body: String, in directory: URL, name: String = "fake-pass-cli") throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let scriptURL = directory.appendingPathComponent(name)
+        try Data(body.utf8).write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        return scriptURL
+    }
+
+    private func waitForFile(_ url: URL, timeoutSeconds: TimeInterval = 3.0) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: url.path) {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    func testCLICommandsRunSeriallyWithoutOverlap() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("protonpass-serial-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lockDir = dir.appendingPathComponent("running.lock").path
+        let overlapFile = dir.appendingPathComponent("overlap.flag").path
+        let countFile = dir.appendingPathComponent("invocations.log").path
+
+        let script = """
+        #!/bin/sh
+        if ! mkdir "\(lockDir)" 2>/dev/null; then
+            echo "OVERLAP" > "\(overlapFile)"
+            exit 1
+        fi
+        trap 'rmdir "\(lockDir)" 2>/dev/null || true' EXIT
+        sleep 0.06
+        echo "$*" >> "\(countFile)"
+        case "$1" in
+            info)
+                printf '{"email":"serial@proton.me"}\\n'
+                ;;
+            vault)
+                printf '[{"share_id":"s1","name":"Personal"},{"share_id":"s2","name":"Work"}]\\n'
+                ;;
+            share)
+                printf '[]\\n'
+                ;;
+            item)
+                case "$*" in
+                    *--share-id=s1*)
+                        printf '[{"id":"i1","share_id":"s1","content":{"title":"Alpha","content":{"Login":{"username":"u1","password":"p1"}}}}]\\n'
+                        ;;
+                    *)
+                        printf '[{"id":"i2","share_id":"s2","content":{"title":"Beta","content":{"Login":{"username":"u2","password":"p2"}}}}]\\n'
+                        ;;
+                esac
+                ;;
+            *)
+                printf '{}'
+                ;;
+        esac
+        """
+
+        let cliURL = try writeExecutableScript(script, in: dir)
+        let cliPath = cliURL.path
+        let service = ProtonPassCLIService()
+
+        let output = try runAsync(timeoutSeconds: 15) {
+            async let fetchTask = service.fetchAllVaultsAndItems(cliPath: cliPath, includeAccountEmail: true)
+            async let infoTask1 = service.checkSession(cliPath: cliPath)
+            async let infoTask2 = service.checkSession(cliPath: cliPath)
+            return SerialFetchTestOutput(
+                fetchResult: try await fetchTask,
+                email1: try await infoTask1,
+                email2: try await infoTask2
+            )
+        }
+        let fetchResult = output.fetchResult
+        let email1 = output.email1
+        let email2 = output.email2
+
+        expectFalse(
+            FileManager.default.fileExists(atPath: overlapFile),
+            "concurrent pass-cli invocations overlapped"
+        )
+        expectEqual(fetchResult.vaults.map(\.shareId), ["s1", "s2"])
+        expectEqual(fetchResult.items.map(\.title), ["Alpha", "Beta"])
+        expectEqual(fetchResult.accountEmail, "serial@proton.me")
+        expectEqual(email1, "serial@proton.me")
+        expectEqual(email2, "serial@proton.me")
+
+        let logText = (try? String(contentsOfFile: countFile, encoding: .utf8)) ?? ""
+        let lines = logText.split(whereSeparator: \.isNewline)
+        expectEqual(lines.count, 7, "expected vault list + share list + info + 2 item lists + 2 checkSession calls")
+    }
+
+    func testCancellingCallerAfterLaunchDoesNotKillRunningCLIProcess() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("protonpass-cancel-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lockDir = dir.appendingPathComponent("running.lock").path
+        let overlapFile = dir.appendingPathComponent("overlap.flag").path
+        let startedFile = dir.appendingPathComponent("started.flag").path
+        let committedFile = dir.appendingPathComponent("committed.flag").path
+
+        let script = """
+        #!/bin/sh
+        if ! mkdir "\(lockDir)" 2>/dev/null; then
+            echo "OVERLAP" > "\(overlapFile)"
+            exit 1
+        fi
+        trap 'rmdir "\(lockDir)" 2>/dev/null || true' EXIT
+        if [ ! -f "\(committedFile)" ]; then
+            echo "started" > "\(startedFile)"
+            sleep 0.25
+            echo "COMMITTED" > "\(committedFile)"
+        fi
+        printf '{"email":"survived@proton.me"}\\n'
+        """
+
+        let cliURL = try writeExecutableScript(script, in: dir)
+        let cliPath = cliURL.path
+        let startedURL = URL(fileURLWithPath: startedFile)
+        let service = ProtonPassCLIService()
+
+        let task1 = Task.detached {
+            try await service.checkSession(cliPath: cliPath)
+        }
+
+        expectTrue(waitForFile(startedURL), "first CLI process did not start in time")
+
+        task1.cancel()
+        let task1Outcome: String = try runAsync(timeoutSeconds: 5) {
+            do {
+                _ = try await task1.value
+                return "succeeded"
+            } catch is CancellationError {
+                return "cancelled"
+            }
+        }
+        expectEqual(task1Outcome, "cancelled", "cancelled caller should immediately receive CancellationError")
+
+        // Immediately start a second CLI call: it must wait on the serial gate until the first
+        // already-launched process finishes committing and exits, without overlapping.
+        let secondEmail = try runAsync(timeoutSeconds: 5) {
+            try await service.checkSession(cliPath: cliPath)
+        }
+
+        expectEqual(secondEmail, "survived@proton.me")
+        expectFalse(
+            FileManager.default.fileExists(atPath: overlapFile),
+            "second CLI process overlapped with finishing cancelled process"
+        )
+        let committed = (try? String(contentsOfFile: committedFile, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        expectEqual(committed, "COMMITTED", "already-launched CLI process must finish its write instead of being killed")
+    }
+
+    func testCancellingQueuedWaiterDoesNotLeakSerialGate() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("protonpass-queue-cancel-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let startedFile = dir.appendingPathComponent("started.flag").path
+        let countFile = dir.appendingPathComponent("invocations.log").path
+
+        let script = """
+        #!/bin/sh
+        echo "started" > "\(startedFile)"
+        echo "run" >> "\(countFile)"
+        sleep 0.18
+        printf '{"email":"queued@proton.me"}\\n'
+        """
+
+        let cliURL = try writeExecutableScript(script, in: dir)
+        let cliPath = cliURL.path
+        let startedURL = URL(fileURLWithPath: startedFile)
+        let service = ProtonPassCLIService()
+
+        let task1 = Task.detached {
+            try await service.checkSession(cliPath: cliPath)
+        }
+        expectTrue(waitForFile(startedURL), "holding process did not start in time")
+
+        let queuedTask = Task.detached {
+            try await service.checkSession(cliPath: cliPath)
+        }
+        // Give queuedTask a moment to enter the serial gate queue, then cancel it before launch.
+        Thread.sleep(forTimeInterval: 0.04)
+        queuedTask.cancel()
+
+        let queuedOutcome: String = try runAsync(timeoutSeconds: 5) {
+            do {
+                _ = try await queuedTask.value
+                return "succeeded"
+            } catch is CancellationError {
+                return "cancelled"
+            }
+        }
+        expectEqual(queuedOutcome, "cancelled")
+
+        let emails = try runAsync(timeoutSeconds: 5) {
+            let first = try await task1.value
+            let third = try await service.checkSession(cliPath: cliPath)
+            return StringPairTestOutput(first: first, second: third)
+        }
+        expectEqual(emails.first, "queued@proton.me")
+        expectEqual(emails.second, "queued@proton.me")
+
+        let logText = (try? String(contentsOfFile: countFile, encoding: .utf8)) ?? ""
+        let lines = logText.split(whereSeparator: \.isNewline)
+        expectEqual(lines.count, 2, "cancelled queued waiter must never launch a subprocess")
+    }
+
     // MARK: - Registry
 
     static var allTests: [(name: String, run: (ProtonPassTestSuite) -> () throws -> Void)] {
@@ -2245,6 +2515,9 @@ struct ProtonPassTestSuite {
             ("testOfflineCacheRoundTripAndNoSecrets", ProtonPassTestSuite.testOfflineCacheRoundTripAndNoSecrets),
             ("testOfflineCacheRejectsWrongVersionAndCorruptData", ProtonPassTestSuite.testOfflineCacheRejectsWrongVersionAndCorruptData),
             ("testOfflinePreviewFieldsAreNonSecretOnly", ProtonPassTestSuite.testOfflinePreviewFieldsAreNonSecretOnly),
+            ("testCLICommandsRunSeriallyWithoutOverlap", ProtonPassTestSuite.testCLICommandsRunSeriallyWithoutOverlap),
+            ("testCancellingCallerAfterLaunchDoesNotKillRunningCLIProcess", ProtonPassTestSuite.testCancellingCallerAfterLaunchDoesNotKillRunningCLIProcess),
+            ("testCancellingQueuedWaiterDoesNotLeakSerialGate", ProtonPassTestSuite.testCancellingQueuedWaiterDoesNotLeakSerialGate),
         ]
     }
 
@@ -2328,6 +2601,9 @@ final class ProtonPassTests: XCTestCase {
     func testOfflineCacheRoundTripAndNoSecrets() { run(ProtonPassTestSuite.testOfflineCacheRoundTripAndNoSecrets) }
     func testOfflineCacheRejectsWrongVersionAndCorruptData() { run(ProtonPassTestSuite.testOfflineCacheRejectsWrongVersionAndCorruptData) }
     func testOfflinePreviewFieldsAreNonSecretOnly() { run(ProtonPassTestSuite.testOfflinePreviewFieldsAreNonSecretOnly) }
+    func testCLICommandsRunSeriallyWithoutOverlap() { run(ProtonPassTestSuite.testCLICommandsRunSeriallyWithoutOverlap) }
+    func testCancellingCallerAfterLaunchDoesNotKillRunningCLIProcess() { run(ProtonPassTestSuite.testCancellingCallerAfterLaunchDoesNotKillRunningCLIProcess) }
+    func testCancellingQueuedWaiterDoesNotLeakSerialGate() { run(ProtonPassTestSuite.testCancellingQueuedWaiterDoesNotLeakSerialGate) }
 }
 #endif
 

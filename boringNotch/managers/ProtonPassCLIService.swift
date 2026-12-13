@@ -18,11 +18,11 @@ final class ProtonPassCLIService: @unchecked Sendable {
     static let shared = ProtonPassCLIService()
 
     private let lock = NSLock()
+    private let cliGate = CLISerialGate()
     private var activeLoginProcess: Process?
     private var unsupportedShowSecretsCLIPaths = Set<String>()
-    private let maxConcurrentVaults = 3
 
-    private init() {}
+    init() {}
 
     // MARK: - Binary Discovery
 
@@ -266,16 +266,118 @@ final class ProtonPassCLIService: @unchecked Sendable {
         return String(result.prefix(limit))
     }
 
+    /// Thread-safe async FIFO gate that ensures at most one `pass-cli` process runs at a time.
+    /// Prevents concurrent invocations from racing on the same rotating OAuth refresh token.
+    private final class CLISerialGate: @unchecked Sendable {
+        private final class Waiter: @unchecked Sendable {
+            var continuation: CheckedContinuation<Void, Error>?
+            var cancelled = false
+            var acquired = false
+        }
+
+        private let lock = NSLock()
+        private var isHeld = false
+        private var waiters: [Waiter] = []
+
+        func acquire() async throws {
+            try Task.checkCancellation()
+
+            let acquiredImmediately: Bool = lock.withLock {
+                if !isHeld {
+                    isHeld = true
+                    return true
+                }
+                return false
+            }
+            if acquiredImmediately {
+                return
+            }
+
+            let waiter = Waiter()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    enum Action {
+                        case acquired
+                        case cancelled
+                        case queued
+                    }
+                    let action: Action = lock.withLock {
+                        if waiter.cancelled {
+                            return .cancelled
+                        }
+                        if !isHeld {
+                            isHeld = true
+                            waiter.acquired = true
+                            return .acquired
+                        }
+                        waiter.continuation = continuation
+                        waiters.append(waiter)
+                        return .queued
+                    }
+                    switch action {
+                    case .acquired:
+                        continuation.resume()
+                    case .cancelled:
+                        continuation.resume(throwing: CancellationError())
+                    case .queued:
+                        break
+                    }
+                }
+            } onCancel: {
+                let cancelledContinuation: CheckedContinuation<Void, Error>? = lock.withLock {
+                    waiter.cancelled = true
+                    guard !waiter.acquired else {
+                        return nil
+                    }
+                    if let index = waiters.firstIndex(where: { $0 === waiter }) {
+                        waiters.remove(at: index)
+                        let cont = waiter.continuation
+                        waiter.continuation = nil
+                        return cont
+                    }
+                    return nil
+                }
+                cancelledContinuation?.resume(throwing: CancellationError())
+            }
+        }
+
+        func release() {
+            let nextContinuation: CheckedContinuation<Void, Error>? = lock.withLock {
+                while !waiters.isEmpty {
+                    let next = waiters.removeFirst()
+                    if next.cancelled {
+                        continue
+                    }
+                    if let cont = next.continuation {
+                        next.continuation = nil
+                        next.acquired = true
+                        return cont
+                    }
+                }
+                isHeld = false
+                return nil
+            }
+            nextContinuation?.resume()
+        }
+    }
+
     private final class ProcessExecutionState: @unchecked Sendable {
         private let lock = NSLock()
         private var didResume = false
-        private var isCancelled = false
+        private var isTaskCancelled = false
+        private var didTimeout = false
         private var didLaunch = false
+        private var didReleaseGate = false
+        private var onReleaseGate: (() -> Void)?
         private var continuation: CheckedContinuation<CommandOutput, Error>?
         private var pendingResult: Result<CommandOutput, Error>?
         private var timeoutWork: DispatchWorkItem?
         var outData = Data()
         var errData = Data()
+
+        init(onReleaseGate: @escaping @Sendable () -> Void) {
+            self.onReleaseGate = onReleaseGate
+        }
 
         /// Attaches the continuation. If a result was already produced (e.g. cancellation
         /// arrived before the continuation existed), it is delivered immediately.
@@ -309,6 +411,17 @@ final class ProtonPassCLIService: @unchecked Sendable {
             cont.resume(with: result)
         }
 
+        func releaseGateOnce() {
+            let release: (() -> Void)? = lock.withLock {
+                guard !didReleaseGate else { return nil }
+                didReleaseGate = true
+                let fn = onReleaseGate
+                onReleaseGate = nil
+                return fn
+            }
+            release?()
+        }
+
         func setTimeoutWork(_ work: DispatchWorkItem) {
             lock.lock()
             timeoutWork = work
@@ -322,27 +435,35 @@ final class ProtonPassCLIService: @unchecked Sendable {
             work?.cancel()
         }
 
-        /// Returns false if cancelled before launch; otherwise records that the launch is going ahead.
+        /// Returns false if cancelled or timed out before launch; otherwise records that the launch is going ahead.
         func markLaunching() -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            if isCancelled { return false }
+            if isTaskCancelled || didTimeout { return false }
             didLaunch = true
             return true
         }
 
-        /// Records cancellation (or timeout). Returns whether the process launch had already begun.
-        func markCancelled() -> Bool {
+        /// Records caller task cancellation. Returns whether the process launch had already begun.
+        func markTaskCancelled() -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            isCancelled = true
+            isTaskCancelled = true
             return didLaunch
         }
 
-        var wasCancelled: Bool {
+        /// Records a hard timeout. Returns whether the process launch had already begun.
+        func markTimedOut() -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            return isCancelled
+            didTimeout = true
+            return didLaunch
+        }
+
+        var wasTimedOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return didTimeout
         }
     }
 
@@ -350,9 +471,19 @@ final class ProtonPassCLIService: @unchecked Sendable {
         executablePath: String,
         arguments: [String],
         stdinData: Data?,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        rejectDuringLogin: Bool = true
     ) async throws -> CommandOutput {
-        try Task.checkCancellation()
+        try await cliGate.acquire()
+
+        if Task.isCancelled {
+            cliGate.release()
+            throw CancellationError()
+        }
+        if rejectDuringLogin && isLoginInProgress {
+            cliGate.release()
+            throw ProtonPassCLIError.notAuthenticated("Finish signing in in your browser first.")
+        }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
@@ -367,12 +498,17 @@ final class ProtonPassCLIService: @unchecked Sendable {
         let stdinPipe = Pipe()
         process.standardInput = stdinPipe
 
-        let state = ProcessExecutionState()
+        let gate = self.cliGate
+        let state = ProcessExecutionState {
+            gate.release()
+        }
 
         let timeoutWork = DispatchWorkItem {
             // Prevent a not-yet-launched process from starting after the timeout fired.
-            _ = state.markCancelled()
-            Self.terminateWithKillEscalation(process)
+            let launched = state.markTimedOut()
+            if launched {
+                Self.terminateWithKillEscalation(process)
+            }
             state.resumeOnce(.failure(ProtonPassCLIError.timeout("pass-cli timed out. Please try again.")))
         }
         state.setTimeoutWork(timeoutWork)
@@ -390,6 +526,7 @@ final class ProtonPassCLIService: @unchecked Sendable {
                     guard state.markLaunching() else {
                         state.cancelTimeout()
                         Self.closePipes([stdinPipe, stdoutPipe, stderrPipe])
+                        state.releaseGateOnce()
                         state.resumeOnce(.failure(CancellationError()))
                         return
                     }
@@ -399,12 +536,14 @@ final class ProtonPassCLIService: @unchecked Sendable {
                     } catch {
                         state.cancelTimeout()
                         Self.closePipes([stdinPipe, stdoutPipe, stderrPipe])
+                        state.releaseGateOnce()
                         state.resumeOnce(.failure(ProtonPassCLIError.notInstalled(error.localizedDescription)))
                         return
                     }
 
-                    // Cancellation or timeout may have landed between markLaunching and run().
-                    if state.wasCancelled {
+                    // A timeout may have landed between markLaunching and run().
+                    // Caller task cancellation intentionally does NOT kill an already-launched process.
+                    if state.wasTimedOut {
                         Self.terminateWithKillEscalation(process)
                     }
 
@@ -431,6 +570,7 @@ final class ProtonPassCLIService: @unchecked Sendable {
                     process.waitUntilExit()
                     readGroup.wait()
                     state.cancelTimeout()
+                    state.releaseGateOnce()
 
                     state.resumeOnce(.success(CommandOutput(
                         exitCode: process.terminationStatus,
@@ -440,11 +580,12 @@ final class ProtonPassCLIService: @unchecked Sendable {
                 }
             }
         } onCancel: {
-            let launched = state.markCancelled()
-            state.cancelTimeout()
-            if launched {
-                Self.terminateWithKillEscalation(process)
-            }
+            _ = state.markTaskCancelled()
+            // Never kill an already-launched pass-cli process on UI task cancellation: if it already
+            // rotated a Proton refresh token on the server, terminating it before it persists the new
+            // token to Keychain permanently signs the user out. Resume the caller immediately so the
+            // UI stays responsive, while the background worker lets the process finish (still bounded
+            // by timeoutWork) and holds the serial gate until it exits.
             state.resumeOnce(.failure(CancellationError()))
         }
     }
@@ -539,43 +680,6 @@ final class ProtonPassCLIService: @unchecked Sendable {
         let failure: Error?
     }
 
-    /// Runs `operation` over `inputs` with at most `limit` tasks in flight (sliding window).
-    /// Results come back in input order. Any thrown error cancels the remaining work and propagates.
-    private func runBounded<Input: Sendable, Output: Sendable>(
-        _ inputs: [Input],
-        limit: Int,
-        operation: @escaping @Sendable (Input) async throws -> Output
-    ) async throws -> [Output] {
-        guard !inputs.isEmpty else { return [] }
-        let window = max(1, limit)
-
-        return try await withThrowingTaskGroup(of: (Int, Output).self) { group in
-            var nextIndex = 0
-            var results: [(Int, Output)] = []
-            results.reserveCapacity(inputs.count)
-
-            func enqueueNext() {
-                guard nextIndex < inputs.count else { return }
-                let index = nextIndex
-                let input = inputs[index]
-                nextIndex += 1
-                group.addTask {
-                    try Task.checkCancellation()
-                    return (index, try await operation(input))
-                }
-            }
-
-            for _ in 0..<min(window, inputs.count) {
-                enqueueNext()
-            }
-            while let finished = try await group.next() {
-                results.append(finished)
-                enqueueNext()
-            }
-            return results.sorted { $0.0 < $1.0 }.map { $0.1 }
-        }
-    }
-
     private static func isGlobalFailure(_ error: Error) -> Bool {
         guard let cliError = error as? ProtonPassCLIError else { return false }
         switch cliError {
@@ -604,25 +708,24 @@ final class ProtonPassCLIService: @unchecked Sendable {
         return try? await checkSession(cliPath: cliPath)
     }
 
-    /// Lists vaults and items. The vault list, the "shared with me" share list and (optionally) the account
-    /// lookup are independent subprocesses and run concurrently; item listing for every vault and every
-    /// individually shared share then runs in a single bounded batch.
+    /// Lists vaults and items sequentially so `pass-cli` never runs concurrently against the same
+    /// rotating OAuth refresh token.
     func fetchAllVaultsAndItems(
         cliPath: String,
         includeAccountEmail: Bool = false
     ) async throws -> ProtonPassVaultFetchResult {
-        async let vaultDataTask = runCLI(
+        let vaultData = try await runCLI(
             cliPath: cliPath,
             arguments: ["vault", "list", "--output", "json"],
             timeoutSeconds: 25
         )
-        async let sharedIDsTask = fetchSharedShareIDsBestEffort(cliPath: cliPath)
-        async let accountEmailTask = accountEmailIfRequested(includeAccountEmail, cliPath: cliPath)
-
-        let vaultData = try await vaultDataTask
         var vaults = try ProtonPassJSONParser.parseVaults(from: vaultData)
-        let sharedIDs = await sharedIDsTask
-        let accountEmail = await accountEmailTask
+        try Task.checkCancellation()
+
+        let sharedIDs = await fetchSharedShareIDsBestEffort(cliPath: cliPath)
+        try Task.checkCancellation()
+
+        let accountEmail = await accountEmailIfRequested(includeAccountEmail, cliPath: cliPath)
         try Task.checkCancellation()
 
         let vaultShareIDs = Set(vaults.map(\.shareId))
@@ -634,23 +737,23 @@ final class ProtonPassCLIService: @unchecked Sendable {
         }
 
         // One failing vault must not sink the rest; failures of shared shares are best-effort and ignored.
-        let outcomes: [FetchJobOutcome] = try await runBounded(
-            jobs,
-            limit: maxConcurrentVaults
-        ) { [self] job in
+        var outcomes: [FetchJobOutcome] = []
+        outcomes.reserveCapacity(jobs.count)
+        for job in jobs {
+            try Task.checkCancellation()
             do {
-                let batch = try await self.fetchItemsForVault(
+                let batch = try await fetchItemsForVault(
                     cliPath: cliPath,
                     shareId: job.shareId,
                     vaultName: job.vaultName,
                     sharedWithMe: job.sharedWithMe
                 )
-                return FetchJobOutcome(job: job, items: batch.items, details: batch.details, failure: nil)
+                outcomes.append(FetchJobOutcome(job: job, items: batch.items, details: batch.details, failure: nil))
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 if !job.sharedWithMe && Self.isGlobalFailure(error) { throw error }
-                return FetchJobOutcome(job: job, items: [], details: [:], failure: error)
+                outcomes.append(FetchJobOutcome(job: job, items: [], details: [:], failure: error))
             }
         }
 

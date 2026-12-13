@@ -59,11 +59,17 @@ struct ContentView: View {
     }
 
     private var currentNotchShape: NotchShape {
-        NotchShape(
+        let bottomRadius: CGFloat
+        if vm.notchState == .open && Defaults[.cornerRadiusScaling] {
+            bottomRadius = cornerRadiusInsets.opened.bottom
+        } else if vm.notchState == .closed && isShowingClosedOmniaSneakPeek {
+            bottomRadius = 18
+        } else {
+            bottomRadius = cornerRadiusInsets.closed.bottom
+        }
+        return NotchShape(
             topCornerRadius: topCornerRadius,
-            bottomCornerRadius: ((vm.notchState == .open) && Defaults[.cornerRadiusScaling])
-                ? cornerRadiusInsets.opened.bottom
-                : cornerRadiusInsets.closed.bottom
+            bottomCornerRadius: bottomRadius
         )
     }
 
@@ -167,7 +173,7 @@ struct ContentView: View {
         case .omniaCall:
             chinWidth += 68
         case .omniaSneakPeek:
-            chinWidth = max(chinWidth, 320)
+            chinWidth = max(chinWidth + 152, 344)
         case .music:
             chinWidth += (2 * max(0, vm.effectiveClosedNotchHeight - 12) + 20)
         case .aiUsage:
@@ -206,7 +212,7 @@ struct ContentView: View {
                         vm.notchState == .open
                         ? Defaults[.cornerRadiusScaling]
                         ? (cornerRadiusInsets.opened.top) : (cornerRadiusInsets.opened.bottom)
-                        : ((isShowingClosedAIUsageWings || isShowingClosedOmniaUnread || isShowingClosedOmniaCall || isShowingClosedCatWings) ? 13 : cornerRadiusInsets.closed.bottom)
+                        : ((isShowingClosedAIUsageWings || isShowingClosedOmniaUnread || isShowingClosedOmniaCall || isShowingClosedOmniaSneakPeek || isShowingClosedCatWings) ? 13 : cornerRadiusInsets.closed.bottom)
                     )
                     .padding([.horizontal, .bottom], vm.notchState == .open ? 12 : 0)
                     .background(.black)

@@ -909,6 +909,9 @@ final class ProtonPassManager: ObservableObject {
             authState = .notInstalled
             return true
         case .notAuthenticated:
+            if case .loggingIn = authState {
+                return true
+            }
             wipeAllCachedData()
             clearOfflineCache()
             accountEmail = nil
@@ -969,6 +972,13 @@ final class ProtonPassManager: ObservableObject {
                     mergedDetails[key] = detail
                 }
                 self.detailsCache = mergedDetails
+                if let loadingID = self.detailLoadingItemID, mergedDetails[loadingID] != nil {
+                    self.detailTask?.cancel()
+                    self.detailTask = nil
+                    self.detailGeneration &+= 1
+                    self.detailLoadingItemID = nil
+                    self.isLoadingDetail = false
+                }
 
                 self.vaults = result.vaults
                 if let shareId = self.selectedVaultShareId,

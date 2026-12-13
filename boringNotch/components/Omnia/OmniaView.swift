@@ -941,6 +941,19 @@ private struct OmniaChatRow: View {
 
     // MARK: Bottom line
 
+    private var previewLine: String {
+        guard let last = chat.lastMessage else { return "" }
+        let text = last.previewText
+        guard !text.isEmpty else { return "" }
+        if last.isFromMe {
+            return "You: \(text)"
+        }
+        if !chat.isDirect, !last.senderName.isEmpty {
+            return "\(last.senderName): \(text)"
+        }
+        return text
+    }
+
     private var bottomLine: some View {
         HStack(spacing: 4) {
             Group {
@@ -948,8 +961,8 @@ private struct OmniaChatRow: View {
                     Text("Typing…")
                         .foregroundStyle(accent)
                 } else {
-                    Text(chat.lastMessage?.previewText ?? "")
-                        .foregroundStyle(.white.opacity(0.5))
+                    Text(previewLine)
+                        .foregroundStyle(.white.opacity(chat.isUnread ? 0.78 : 0.48))
                 }
             }
             .font(.system(size: 10.5))

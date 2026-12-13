@@ -192,11 +192,11 @@ struct OmniaMessage: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// A one-line summary for chat rows and sneak peeks.
+    /// A one-line summary for chat rows and sneak peeks (collapses newlines and extra whitespace).
     var previewText: String {
         if isRedacted { return "Message removed" }
         if isEncrypted { return "Encrypted message" }
-        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.collapsedWhitespace(body)
         let mediaLabel: String
         switch msgtype {
         case "m.image": mediaLabel = "Photo"
@@ -208,6 +208,11 @@ struct OmniaMessage: Identifiable, Equatable, Sendable {
         }
         // Media events carry the file name as body unless the sender added a caption.
         return trimmed.isEmpty || Self.looksLikeFilename(trimmed) ? mediaLabel : trimmed
+    }
+
+    private static func collapsedWhitespace(_ text: String) -> String {
+        let parts = text.split(whereSeparator: \.isWhitespace)
+        return parts.joined(separator: " ")
     }
 
     private static func looksLikeFilename(_ text: String) -> Bool {
@@ -233,6 +238,7 @@ struct OmniaChat: Identifiable, Equatable, Sendable {
     let isMarkedUnread: Bool
     let isMuted: Bool
     let isPinned: Bool
+    let isLowPriority: Bool
     let isDirect: Bool
     let isEncryptedRoom: Bool
     let typingUsers: [String]
@@ -240,7 +246,7 @@ struct OmniaChat: Identifiable, Equatable, Sendable {
     let snoozedUntil: Date?
     let effectiveSendRoomID: String
 
-    var isUnread: Bool { unreadCount > 0 || isMarkedUnread }
+    var isUnread: Bool { unreadCount > 0 || highlightCount > 0 || isMarkedUnread }
     var primaryNetwork: OmniaNetwork? { networks.first }
 }
 

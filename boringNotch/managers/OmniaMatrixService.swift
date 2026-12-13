@@ -470,8 +470,8 @@ enum OmniaMatrixService {
     // MARK: Sync
 
     /// Bump whenever the sync filter definition changes so clients recreate their persisted filter.
-    /// v3: timeline limit raised from 3 to 30 so short sleeps no longer silently drop messages.
-    nonisolated static let syncFilterVersion = 3
+    /// v4: add `m.receipt` and `com.famedly.marked_unread` so unread state stays accurate across clients.
+    nonisolated static let syncFilterVersion = 4
 
     nonisolated static func createSyncFilter(credentials: OmniaCredentials) async throws -> String {
         let base = try normalizedBase(credentials.homeserverURL)
@@ -500,10 +500,10 @@ enum OmniaMatrixService {
                     "types": ["m.room.name", "m.room.avatar", "m.room.create", "m.room.member", "m.bridge", "m.room.encryption"]
                 ] as [String: Any],
                 "ephemeral": [
-                    "types": ["m.typing"]
+                    "types": ["m.typing", "m.receipt"]
                 ] as [String: Any],
                 "account_data": [
-                    "types": ["m.tag", "m.fully_read", "m.marked_unread"]
+                    "types": ["m.tag", "m.fully_read", "m.marked_unread", "com.famedly.marked_unread"]
                 ] as [String: Any]
             ] as [String: Any],
             "account_data": [
@@ -767,7 +767,8 @@ enum OmniaMatrixService {
     nonisolated static func markAsRead(
         credentials: OmniaCredentials,
         roomID: String,
-        eventID: String?
+        eventID: String?,
+        clearLegacyMarkedUnread: Bool = false
     ) async throws {
         let base = try normalizedBase(credentials.homeserverURL)
         let encodedRoom = encodePathSegment(roomID)
@@ -793,6 +794,18 @@ enum OmniaMatrixService {
             accessToken: credentials.accessToken,
             jsonBody: try encodeJSON(["unread": false])
         )
+
+        if clearLegacyMarkedUnread {
+            let legacyPath = "/_matrix/client/v3/user/\(encodePathSegment(credentials.userID))/rooms/\(encodedRoom)/account_data/com.famedly.marked_unread"
+            let legacyURL = try makeURL(base, path: legacyPath)
+            _ = try? await send(
+                session: apiSession,
+                method: "PUT",
+                url: legacyURL,
+                accessToken: credentials.accessToken,
+                jsonBody: try encodeJSON(["unread": false])
+            )
+        }
     }
 
     /// Best-effort typing notification.
@@ -1260,6 +1273,10 @@ enum OmniaMatrixService {
             let summary = room["summary"] as? [String: Any]
 
             let heroes = (summary?["m.heroes"] as? [Any])?.compactMap { $0 as? String } ?? []
+            // If the server included `unread_notifications`, omitted counters mean 0; if the object itself
+            // is absent (incremental sync with no change), preserve the previously known counters (`nil`).
+            let notificationCount: Int? = unread.map { intValue($0["notification_count"]) ?? 0 }
+            let highlightCount: Int? = unread.map { intValue($0["highlight_count"]) ?? 0 }
 
             joined.append(
                 MatrixJoinedRoomSync(
@@ -1269,8 +1286,8 @@ enum OmniaMatrixService {
                     prevBatch: timeline?["prev_batch"] as? String,
                     ephemeralEvents: parseEvents((room["ephemeral"] as? [String: Any])?["events"]),
                     accountDataEvents: parseEvents((room["account_data"] as? [String: Any])?["events"]),
-                    notificationCount: intValue(unread?["notification_count"]),
-                    highlightCount: intValue(unread?["highlight_count"]),
+                    notificationCount: notificationCount,
+                    highlightCount: highlightCount,
                     heroes: heroes,
                     joinedMemberCount: intValue(summary?["m.joined_member_count"]),
                     invitedMemberCount: intValue(summary?["m.invited_member_count"]),

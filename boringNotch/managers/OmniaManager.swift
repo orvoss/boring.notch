@@ -84,15 +84,19 @@ private struct OmniaCachedRoomState: Codable, Sendable {
     let notificationCount: Int
     let highlightCount: Int
     let isMarkedUnread: Bool
+    let isMarkedUnreadLegacy: Bool?
     let isPinned: Bool
+    let isLowPriority: Bool?
     let fullyReadEventID: String?
+    let lastReadReceiptEventID: String?
+    let lastReadReceiptTs: Int64?
     let lastActivityTs: Int64
     /// Optional so caches written by older versions still decode.
     let prevBatch: String?
 }
 
 private struct OmniaSyncCacheSnapshot: Codable, Sendable {
-    static let currentVersion = 1
+    static let currentVersion = 2
 
     let version: Int
     let homeserverURL: String
@@ -346,9 +350,17 @@ final class OmniaManager: ObservableObject {
         var notificationCount: Int = 0
         var highlightCount: Int = 0
         var isMarkedUnread: Bool = false
+        var isMarkedUnreadLegacy: Bool = false
         var isPinned: Bool = false
+        var isLowPriority: Bool = false
         var fullyReadEventID: String?
+        var lastReadReceiptEventID: String?
+        var lastReadReceiptTs: Int64?
         var typingUserIDs: [String] = []
+
+        var isAnyMarkedUnread: Bool {
+            isMarkedUnread || isMarkedUnreadLegacy
+        }
         var lastActivityTs: Int64 = 0
         var hasFetchedHistory: Bool = false
         /// Token to paginate backwards from (`timeline.prev_batch` or the last `/messages` `end`).
@@ -411,6 +423,7 @@ final class OmniaManager: ObservableObject {
     private var typingStopTasks: [String: Task<Void, Never>] = [:]
 
     private var sneakPeekHideTask: Task<Void, Never>?
+    private var isSneakPeekHovered: Bool = false
     private var callAlertExpireTask: Task<Void, Never>?
     private var copiedFeedbackTask: Task<Void, Never>?
     private var sendErrorClearTask: Task<Void, Never>?
@@ -663,7 +676,9 @@ final class OmniaManager: ObservableObject {
             switch activeFilter {
             case .unread:
                 result = chats.filter { chat in
-                    guard chat.isUnread else { return false }
+                    guard chat.isUnread,
+                          !chat.isLowPriority,
+                          chat.verificationCode == nil else { return false }
                     if let snoozedUntil = chat.snoozedUntil, snoozedUntil > now {
                         return false
                     }
@@ -1098,8 +1113,12 @@ final class OmniaManager: ObservableObject {
             room.notificationCount = cached.notificationCount
             room.highlightCount = cached.highlightCount
             room.isMarkedUnread = cached.isMarkedUnread
+            room.isMarkedUnreadLegacy = cached.isMarkedUnreadLegacy ?? false
             room.isPinned = cached.isPinned
+            room.isLowPriority = cached.isLowPriority ?? false
             room.fullyReadEventID = cached.fullyReadEventID
+            room.lastReadReceiptEventID = cached.lastReadReceiptEventID
+            room.lastReadReceiptTs = cached.lastReadReceiptTs
             room.lastActivityTs = cached.lastActivityTs
             room.prevBatch = cached.prevBatch
             restoredRooms[cached.roomID] = room
@@ -1158,8 +1177,12 @@ final class OmniaManager: ObservableObject {
                 notificationCount: room.notificationCount,
                 highlightCount: room.highlightCount,
                 isMarkedUnread: room.isMarkedUnread,
+                isMarkedUnreadLegacy: room.isMarkedUnreadLegacy,
                 isPinned: room.isPinned,
+                isLowPriority: room.isLowPriority,
                 fullyReadEventID: room.fullyReadEventID,
+                lastReadReceiptEventID: room.lastReadReceiptEventID,
+                lastReadReceiptTs: room.lastReadReceiptTs,
                 lastActivityTs: room.lastActivityTs,
                 // Not persisted: the cache keeps only the newest few events, so an older token would
                 // make pagination skip the events in between. It is re-established from the next sync
@@ -1343,6 +1366,11 @@ final class OmniaManager: ObservableObject {
                         room.typingUserIDs = filtered
                         roomTypingChanged = true
                     }
+                } else if event.type == "m.receipt" {
+                    if applyReceiptEvent(event, myUserID: myID, to: &room) {
+                        roomChanged = true
+                        roomPersistentChanged = true
+                    }
                 }
             }
 
@@ -1352,8 +1380,12 @@ final class OmniaManager: ObservableObject {
                     switch event.type {
                     case "m.marked_unread":
                         room.isMarkedUnread = event.content["unread"]?.boolValue ?? false
+                    case "com.famedly.marked_unread":
+                        room.isMarkedUnreadLegacy = event.content["unread"]?.boolValue ?? false
                     case "m.tag":
-                        room.isPinned = event.content["tags"]?["m.favourite"] != nil
+                        let tags = event.content["tags"]?.objectValue
+                        room.isPinned = tags?["m.favourite"] != nil
+                        room.isLowPriority = tags?["m.lowpriority"] != nil
                     case "m.fully_read":
                         room.fullyReadEventID = event.content["event_id"]?.stringValue
                     default:
@@ -1392,7 +1424,7 @@ final class OmniaManager: ObservableObject {
         for roomID in roomsWithGap {
             guard let room = rooms[roomID] else { continue }
             let isSelected = selectedChat?.memberRoomIDs.contains(roomID) ?? false
-            if isSelected || room.notificationCount > 0 || room.isMarkedUnread {
+            if isSelected || room.notificationCount > 0 || room.isAnyMarkedUnread {
                 Task { [weak self] in
                     await self?.fillGap(roomID: roomID, credentials: creds)
                 }
@@ -1427,6 +1459,120 @@ final class OmniaManager: ObservableObject {
             }
         }
         directRoomIDs = ids
+    }
+
+    /// Parses our own `m.read` / `m.read.private` entries from an `m.receipt` ephemeral event,
+    /// advancing `room.lastReadReceiptEventID` / `room.lastReadReceiptTs` if a newer receipt arrived.
+    private func applyReceiptEvent(_ event: MatrixRawEvent, myUserID: String, to room: inout RoomState) -> Bool {
+        var bestEventID: String? = room.lastReadReceiptEventID
+        var bestTs: Int64? = room.lastReadReceiptTs
+        var bestTimelineIndex: Int? = bestEventID.flatMap { room.timelineOrder.firstIndex(of: $0) }
+        var changed = false
+
+        for (eventID, receiptTypesValue) in event.content {
+            guard let receiptTypes = receiptTypesValue.objectValue else { continue }
+            for receiptType in ["m.read", "m.read.private"] {
+                guard let users = receiptTypes[receiptType]?.objectValue,
+                      let myEntry = users[myUserID]?.objectValue else { continue }
+                // Ignore thread-scoped receipts for non-main threads.
+                if let threadID = myEntry["thread_id"]?.stringValue, !threadID.isEmpty, threadID != "main" {
+                    continue
+                }
+                let ts = myEntry["ts"]?.int64Value
+                let candidateIndex = room.timelineOrder.firstIndex(of: eventID)
+
+                let isNewer: Bool
+                if bestEventID == nil {
+                    isNewer = true
+                } else if let candidateIndex, let currentIndex = bestTimelineIndex {
+                    isNewer = candidateIndex > currentIndex || (candidateIndex == currentIndex && (ts ?? 0) > (bestTs ?? 0))
+                } else if candidateIndex != nil && bestTimelineIndex == nil {
+                    // Prefer a receipt that points to a known event in our current timeline over an older off-window one.
+                    isNewer = (ts ?? Int64.max) >= (bestTs ?? 0)
+                } else if let ts, let currentTs = bestTs {
+                    isNewer = ts > currentTs
+                } else {
+                    isNewer = eventID != bestEventID && ts != nil
+                }
+
+                if isNewer {
+                    bestEventID = eventID
+                    if let ts { bestTs = ts }
+                    bestTimelineIndex = candidateIndex
+                    changed = true
+                }
+            }
+        }
+
+        if changed {
+            room.lastReadReceiptEventID = bestEventID
+            room.lastReadReceiptTs = bestTs
+        }
+        return changed
+    }
+
+    /// Reconciles server `notificationCount`/`highlightCount` with timeline events, our own sent messages,
+    /// `m.fully_read` and `m.receipt` (`m.read` / `m.read.private`) so unread state stays accurate across
+    /// devices, bridges and muted rooms.
+    private func effectiveUnreadCounts(for room: RoomState, myUserID: String) -> (unread: Int, highlight: Int) {
+        let serverUnread = max(0, room.notificationCount)
+        let serverHighlight = max(0, room.highlightCount)
+
+        // Collect displayable timeline events (non-redacted messages, stickers, encrypted messages).
+        var displayable: [(timelineIndex: Int, eventID: String, sender: String, ts: Int64)] = []
+        displayable.reserveCapacity(room.timelineOrder.count)
+        for (idx, eventID) in room.timelineOrder.enumerated() {
+            guard !room.redactedEventIDs.contains(eventID),
+                  let ev = room.eventsByID[eventID] else { continue }
+            if ev.type == "m.room.message" && ev.content.isEmpty { continue }
+            displayable.append((idx, eventID, ev.sender ?? "", ev.originServerTs ?? 0))
+        }
+
+        guard !displayable.isEmpty else {
+            // If we have timeline events (all redacted), nothing is unread; if timeline is empty, trust server.
+            if !room.timelineOrder.isEmpty {
+                return (0, 0)
+            }
+            return (max(serverUnread, serverHighlight), serverHighlight)
+        }
+
+        // If our own message (or a pending local echo) is the latest message in the room, we're caught up.
+        if let lastDisplayable = displayable.last, lastDisplayable.sender == myUserID {
+            return (0, 0)
+        }
+        if let latestEcho = room.localEchoes.max(by: { $0.timestamp < $1.timestamp }),
+           let lastDisplayable = displayable.last,
+           Int64(latestEcho.timestamp.timeIntervalSince1970 * 1000) >= lastDisplayable.ts {
+            return (0, 0)
+        }
+
+        // Locate our read markers (`m.fully_read` and `m.read` / `m.read.private`) in `timelineOrder`.
+        var markerTimelineIndex: Int? = nil
+        if let fullyRead = room.fullyReadEventID,
+           let idx = room.timelineOrder.firstIndex(of: fullyRead) {
+            markerTimelineIndex = idx
+        }
+        if let receiptID = room.lastReadReceiptEventID,
+           let idx = room.timelineOrder.firstIndex(of: receiptID) {
+            markerTimelineIndex = max(markerTimelineIndex ?? idx, idx)
+        }
+
+        let myLastTimelineIndex = displayable.last(where: { $0.sender == myUserID })?.timelineIndex
+
+        if let markerIdx = markerTimelineIndex {
+            let readFrontier = max(markerIdx, myLastTimelineIndex ?? -1)
+            let localUnread = displayable.reduce(0) { count, entry in
+                (entry.timelineIndex > readFrontier && entry.sender != myUserID) ? count + 1 : count
+            }
+            if localUnread == 0 {
+                // Read marker is at or past the latest incoming message -> caught up even if server count lagged.
+                return (0, 0)
+            }
+            // Use the higher of local and server counts so muted rooms (serverUnread == 0) still show unread.
+            return (max(localUnread, serverUnread, serverHighlight), serverHighlight)
+        }
+
+        return (max(serverUnread, serverHighlight), serverHighlight)
     }
 
     private func applyStateEvent(_ event: MatrixRawEvent, to room: inout RoomState) {
@@ -1774,11 +1920,11 @@ final class OmniaManager: ObservableObject {
             chats = builtChats
         }
 
-        // Unread totals (non-muted, non-snoozed visible chats)
+        // Unread totals (non-muted, non-low-priority, non-snoozed, non-code visible chats)
         let now = Date()
         var msgTotal = 0
         var chatTotal = 0
-        for chat in builtChats where !chat.isMuted && chat.isUnread {
+        for chat in builtChats where !chat.isMuted && !chat.isLowPriority && chat.verificationCode == nil && chat.isUnread {
             if let snoozedUntil = chat.snoozedUntil, snoozedUntil > now {
                 continue
             }
@@ -1830,11 +1976,16 @@ final class OmniaManager: ObservableObject {
             return false
         }
 
-        // Check archived: hide if archived and no newer activity (and not explicitly unread)
+        // Skip WhatsApp Status Broadcast (shown as Stories in omnia, not a chat)
+        if room.name == "WhatsApp Status Broadcast",
+           resolveNetwork(for: room, myUserID: myUserID) == .whatsapp {
+            return false
+        }
+
+        // Check archived: hide until a message newer than archivedAt arrives (matches omnia)
         let effectiveActivity = max(room.lastActivityTs, accountData.roomMap[room.roomID]?.lastMessageAt ?? 0)
         if let archivedAt = accountData.archivedRooms[room.roomID] {
-            let hasUnread = room.notificationCount > 0 || room.isMarkedUnread
-            if effectiveActivity <= archivedAt && !hasUnread {
+            if effectiveActivity <= archivedAt {
                 return false
             }
         }
@@ -1902,10 +2053,16 @@ final class OmniaManager: ObservableObject {
             }
         }
 
-        let unreadCount = memberStates.reduce(0) { $0 + $1.notificationCount }
-        let highlightCount = memberStates.reduce(0) { $0 + $1.highlightCount }
-        let isMarkedUnread = memberStates.contains { $0.isMarkedUnread }
+        var unreadCount = 0
+        var highlightCount = 0
+        for state in memberStates {
+            let counts = effectiveUnreadCounts(for: state, myUserID: myUserID)
+            unreadCount += counts.unread
+            highlightCount += counts.highlight
+        }
+        let isMarkedUnread = memberStates.contains { $0.isAnyMarkedUnread }
         let isPinned = memberStates.contains { $0.isPinned }
+        let isLowPriority = !isPinned && memberStates.allSatisfy { $0.isLowPriority }
         let isMuted = memberStates.allSatisfy { isRoomMuted($0, myUserID: myUserID, nowMs: nowMs) }
         let isDirect = memberStates.allSatisfy { state in
             directRoomIDs.contains(state.roomID) || (state.joinedMemberCount ?? 0) == 2
@@ -1935,16 +2092,30 @@ final class OmniaManager: ObservableObject {
         var reminderReturned = false
         for state in memberStates {
             if let reminder = accountData.reminders[state.roomID] {
+                let readAfterReminder: Bool = {
+                    if let receiptTs = state.lastReadReceiptTs, receiptTs >= reminder.at {
+                        return true
+                    }
+                    if let last = latestMessage, last.isFromMe,
+                       Int64(last.timestamp.timeIntervalSince1970 * 1000) >= reminder.at {
+                        return true
+                    }
+                    return false
+                }()
                 if reminder.returned {
-                    reminderReturned = true
+                    if !readAfterReminder {
+                        reminderReturned = true
+                    }
                 } else if let snoozedAt = reminder.snoozedAt, latestTs > snoozedAt {
                     // A new message arrived after the chat was snoozed — resurface it
-                    reminderReturned = true
+                    if !readAfterReminder {
+                        reminderReturned = true
+                    }
                 } else {
                     let wakeDate = Date(timeIntervalSince1970: Double(reminder.at) / 1000.0)
                     if wakeDate > Date() {
                         snoozedUntil = wakeDate
-                    } else {
+                    } else if !readAfterReminder {
                         // Reminder time passed — resurface
                         reminderReturned = true
                     }
@@ -1962,7 +2133,7 @@ final class OmniaManager: ObservableObject {
            !last.isRedacted,
            !last.isEncrypted {
             let isRecent = Date().timeIntervalSince(last.timestamp) <= 30 * 60
-            if isRecent || unreadCount > 0 || isMarkedUnread {
+            if isRecent || unreadCount > 0 || highlightCount > 0 || isMarkedUnread || reminderReturned {
                 verificationCode = cachedVerificationCode(for: last)
             }
         }
@@ -1984,6 +2155,7 @@ final class OmniaManager: ObservableObject {
             isMarkedUnread: isMarkedUnread || reminderReturned,
             isMuted: isMuted,
             isPinned: isPinned,
+            isLowPriority: isLowPriority,
             isDirect: isDirect,
             isEncryptedRoom: isEncryptedRoom,
             typingUsers: typingNames,
@@ -2617,7 +2789,7 @@ final class OmniaManager: ObservableObject {
                 timestamp: message.timestamp
             )
 
-            presentSneakPeek(item, duration: is2FA ? 12.0 : 5.0)
+            presentSneakPeek(item, duration: is2FA ? 12.0 : 6.0)
         }
     }
 
@@ -2626,16 +2798,35 @@ final class OmniaManager: ObservableObject {
         withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
             activeSneakPeek = item
         }
+        if !isSneakPeekHovered {
+            scheduleSneakPeekHide(forID: item.id, after: duration)
+        }
+    }
+
+    func setSneakPeekHovered(_ hovered: Bool) {
+        isSneakPeekHovered = hovered
+        guard let current = activeSneakPeek else { return }
+        if hovered {
+            sneakPeekHideTask?.cancel()
+            sneakPeekHideTask = nil
+        } else {
+            scheduleSneakPeekHide(forID: current.id, after: 2.2)
+        }
+    }
+
+    private func scheduleSneakPeekHide(forID itemID: String, after duration: TimeInterval) {
+        sneakPeekHideTask?.cancel()
         sneakPeekHideTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(duration))
             guard let self, !Task.isCancelled else { return }
-            if self.activeSneakPeek?.id == item.id {
+            if self.activeSneakPeek?.id == itemID && !self.isSneakPeekHovered {
                 self.dismissSneakPeek()
             }
         }
     }
 
     func dismissSneakPeek() {
+        isSneakPeekHovered = false
         sneakPeekHideTask?.cancel()
         sneakPeekHideTask = nil
         if activeSneakPeek != nil {
@@ -3577,14 +3768,21 @@ final class OmniaManager: ObservableObject {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let chatLatestTs = maxActivityTs(for: chat)
 
-        var targets: [(roomID: String, eventID: String?)] = []
+        var targets: [(roomID: String, eventID: String?, clearLegacy: Bool)] = []
         for roomID in chat.memberRoomIDs {
             guard var room = rooms[roomID] else { continue }
-            targets.append((roomID, room.timelineOrder.last))
+            let lastEventID = room.timelineOrder.last
+            targets.append((roomID, lastEventID, room.isMarkedUnreadLegacy))
             // Optimistic local clear
             room.notificationCount = 0
             room.highlightCount = 0
             room.isMarkedUnread = false
+            room.isMarkedUnreadLegacy = false
+            if let lastEventID {
+                room.fullyReadEventID = lastEventID
+                room.lastReadReceiptEventID = lastEventID
+            }
+            room.lastReadReceiptTs = nowMs
             rooms[roomID] = room
         }
 
@@ -3606,11 +3804,12 @@ final class OmniaManager: ObservableObject {
         }
         scheduleSaveSyncCache()
 
-        for (roomID, eventID) in targets {
+        for (roomID, eventID, clearLegacy) in targets {
             try? await OmniaMatrixService.markAsRead(
                 credentials: creds,
                 roomID: roomID,
-                eventID: eventID
+                eventID: eventID,
+                clearLegacyMarkedUnread: clearLegacy
             )
         }
 

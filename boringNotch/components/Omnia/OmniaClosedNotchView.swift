@@ -181,63 +181,182 @@ struct OmniaClosedSneakPeekView: View {
     @Default(.omniaHidePreviewText) var hidePreviewText
     @Default(.omniaShow2FABanner) var show2FABanner
 
+    @State private var isHoveringReply = false
+    @State private var isHoveringCopy = false
+    @State private var isHoveringDismiss = false
+
+    private let wingWidth: CGFloat = 76
+    private let minCardWidth: CGFloat = 344
     private let copiedGreen = Color(red: 0.19, green: 0.78, blue: 0.35)
+
+    private var isShowing2FA: Bool {
+        item.verificationCode != nil && show2FABanner
+    }
+
+    private var notchWidth: CGFloat {
+        max(0, vm.closedNotchSize.width)
+    }
+
+    private var contentWidth: CGFloat {
+        max(notchWidth + wingWidth * 2, minCardWidth)
+    }
+
+    private var effectiveWingWidth: CGFloat {
+        max(wingWidth, (contentWidth - notchWidth) / 2)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Match the idle closed notch width so the banner's walls align with the camera notch.
-            Color.clear
-                .frame(
-                    width: max(0, vm.closedNotchSize.width - 20),
-                    height: vm.effectiveClosedNotchHeight
-                )
-
-            strip
+            topRow
+            card
+        }
+        .onHover { hovering in
+            manager.setSneakPeekHovered(hovering)
         }
     }
+
+    // MARK: Top row
+
+    @ViewBuilder
+    private var topRow: some View {
+        if vm.hasPhysicalNotch {
+            HStack(spacing: 0) {
+                leftBadge
+                    .padding(.leading, 2)
+                    .frame(width: effectiveWingWidth, height: vm.effectiveClosedNotchHeight, alignment: .leading)
+
+                Rectangle()
+                    .fill(.black)
+                    .frame(width: notchWidth)
+
+                rightMeta
+                    .padding(.trailing, 2)
+                    .frame(width: effectiveWingWidth, height: vm.effectiveClosedNotchHeight, alignment: .trailing)
+            }
+            .frame(height: vm.effectiveClosedNotchHeight, alignment: .center)
+        } else {
+            HStack(spacing: 6) {
+                leftBadge
+                Spacer(minLength: 8)
+                rightMeta
+            }
+            .padding(.horizontal, 4)
+            .frame(width: contentWidth, height: 22, alignment: .center)
+        }
+    }
+
+    @ViewBuilder
+    private var leftBadge: some View {
+        if isShowing2FA {
+            HStack(spacing: 4) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(state.accentColor)
+                Text("2FA Code")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(1)
+            }
+        } else if let network = item.network {
+            HStack(spacing: 4) {
+                OmniaNetworkBadgeView(network: network, size: 13, outlined: false)
+                Text(network.displayName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        } else {
+            HStack(spacing: 4) {
+                OmniaLogoIcon(size: 12, color: state.accentColor)
+                Text("omnia")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private var rightMeta: some View {
+        HStack(spacing: 6) {
+            Text("now")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.45))
+                .lineLimit(1)
+
+            Button {
+                manager.dismissSneakPeek()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(isHoveringDismiss ? 0.9 : 0.58))
+                    .frame(width: 17, height: 17)
+                    .background(
+                        Circle().fill(Color.white.opacity(isHoveringDismiss ? 0.18 : 0.10))
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .onHover { isHoveringDismiss = $0 }
+            .accessibilityLabel("Dismiss notification")
+            .help("Dismiss")
+        }
+    }
+
+    // MARK: Card
 
     private var avatar: some View {
         OmniaAvatarView(
             name: item.chatName,
             image: state.sneakPeekAvatar,
             networks: item.network.map { [$0] } ?? [],
-            size: 20
+            size: 32,
+            badgeOutlineColor: Color(white: 0.08)
         )
     }
 
-    @ViewBuilder
-    private var strip: some View {
+    private var card: some View {
         Group {
             if let code = item.verificationCode, show2FABanner {
-                codeStrip(code: code)
+                codeCard(code: code)
             } else {
-                messageStrip
+                messageCard
             }
         }
         .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(width: contentWidth)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.065))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.5)
+        )
         .padding(.top, 2)
-        .padding(.bottom, 7)
-        .frame(maxWidth: 320)
+        .padding(.bottom, 10)
         .contentShape(Rectangle())
     }
 
     // MARK: Verification code
 
-    private func codeStrip(code: String) -> some View {
+    private func codeCard(code: String) -> some View {
         let copied = state.copiedCode == code
 
-        return HStack(spacing: 8) {
+        return HStack(alignment: .center, spacing: 10) {
             avatar
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(item.chatName)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Text("Verification code")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.62))
                     .lineLimit(1)
             }
 
@@ -246,55 +365,80 @@ struct OmniaClosedSneakPeekView: View {
             Button {
                 manager.copyVerificationCode(code, roomID: item.roomID)
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: copied ? "checkmark" : "key.fill")
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
 
                     Text(code)
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .tracking(0.6)
                         .lineLimit(1)
 
-                    Text(copied ? "· Copied" : "· Copy")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .opacity(0.85)
+                    Text(copied ? "Copied" : "Copy")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .opacity(0.88)
                 }
                 .foregroundStyle(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(copied ? copiedGreen : OmniaBrand.purple))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(copied ? copiedGreen : state.accentColor)
+                        .overlay(
+                            Capsule().fill(Color.white.opacity(isHoveringCopy ? 0.14 : 0))
+                        )
+                )
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Copy verification code")
+            .onHover { isHoveringCopy = $0 }
+            .accessibilityLabel(copied ? "Copied verification code" : "Copy verification code \(code)")
+            .help("Copy verification code")
         }
     }
 
     // MARK: Regular message
 
-    private var messageStrip: some View {
-        HStack(spacing: 8) {
+    private var messageCard: some View {
+        HStack(alignment: .center, spacing: 10) {
             avatar
 
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2.5) {
                 HStack(spacing: 4) {
                     Text(item.chatName)
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     if let sender = item.senderName, !sender.isEmpty {
-                        Text(sender)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
+                        Text("· \(sender)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .layoutPriority(-1)
                     }
                 }
 
-                Text(hidePreviewText ? "New message" : item.preview)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.white.opacity(0.72))
-                    .lineLimit(1)
+                if hidePreviewText {
+                    HStack(spacing: 4) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.55))
+                        Text("New message")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.white.opacity(0.68))
+                            .lineLimit(1)
+                    }
+                } else {
+                    Text(item.preview)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.84))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             Spacer(minLength: 4)
@@ -302,15 +446,26 @@ struct OmniaClosedSneakPeekView: View {
             Button {
                 openChatToReply()
             } label: {
-                Text("Reply")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(OmniaBrand.purple)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(OmniaBrand.purple.opacity(0.28)))
-                    .contentShape(Capsule())
+                HStack(spacing: 4) {
+                    Image(systemName: "arrowshape.turn.up.left.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("Reply")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5.5)
+                .background(
+                    Capsule()
+                        .fill(state.accentColor)
+                        .overlay(
+                            Capsule().fill(Color.white.opacity(isHoveringReply ? 0.14 : 0))
+                        )
+                )
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .onHover { isHoveringReply = $0 }
             .accessibilityLabel("Reply to \(item.chatName)")
             .help("Open this chat and reply")
         }
