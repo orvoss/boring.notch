@@ -12,7 +12,7 @@ struct TabButton: View {
     let icon: String
     let selected: Bool
     var isOmniaLogo: Bool = false
-    var badgeCount: Int = 0
+    var hasUnread: Bool = false
     var compactPadding: Bool = false
     let onClick: () -> Void
     
@@ -22,7 +22,8 @@ struct TabButton: View {
                 if isOmniaLogo {
                     OmniaLogoIcon(
                         size: HeaderIconMetrics.glyphSize,
-                        color: selected ? .white : (badgeCount > 0 ? OmniaBrand.purple : .gray)
+                        // Unreads are shown by colour alone, no count.
+                        color: hasUnread ? OmniaBrand.purple : (selected ? .white : .gray)
                     )
                 } else {
                     Image(systemName: icon)
@@ -30,22 +31,6 @@ struct TabButton: View {
                 }
             }
             .frame(width: HeaderIconMetrics.glyphSize, height: HeaderIconMetrics.glyphSize)
-            // Badge hangs off the glyph's top-right corner so it never covers the icon itself.
-            .overlay(alignment: .topTrailing) {
-                if badgeCount > 0 {
-                    Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .fixedSize()
-                        .padding(.horizontal, badgeCount > 9 ? 3.5 : 3)
-                        .frame(minWidth: 12, minHeight: 12)
-                        .background(Capsule().fill(OmniaBrand.purpleBadge))
-                        .overlay(Capsule().stroke(Color.black, lineWidth: 1.5))
-                        .alignmentGuide(.top) { d in d.height * 0.4 }
-                        .alignmentGuide(.trailing) { d in d.width * 0.35 }
-                }
-            }
             .padding(.horizontal, compactPadding ? 11 : 15)
             .frame(maxHeight: .infinity)
             .contentShape(Capsule())

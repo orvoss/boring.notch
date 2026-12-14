@@ -55,7 +55,7 @@ struct TabSelectionView: View {
                         icon: tab.icon,
                         selected: coordinator.currentView == tab.view,
                         isOmniaLogo: tab.view == .omnia,
-                        badgeCount: tab.view == .omnia ? omniaManager.totalUnreadCount : 0,
+                        hasUnread: tab.view == .omnia && omniaManager.totalUnreadCount > 0,
                         compactPadding: isCompact
                     ) {
                         withAnimation(.smooth) {

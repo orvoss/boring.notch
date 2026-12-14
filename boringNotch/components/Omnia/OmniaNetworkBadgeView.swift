@@ -3,7 +3,7 @@
 //  boringNotch
 //
 //  Network badges (white vector logo on the network's colour or gradient), the omnia
-//  monogram icon and the avatar-with-badge used across the omnia notch UI.
+//  logo icon and the avatar-with-badge used across the omnia notch UI.
 //
 //  The logo paths, scale/nudge transforms and fill rules mirror
 //  omnia-windows/ui/src/lib/network-logos.json (Simple Icons, CC0), drawn on a 24 x 24 box.
@@ -488,10 +488,6 @@ private enum OmniaNetworkLogos {
         evenOdd: false
     )
 
-    /// omnia monogram: a round chat bubble with a squared bottom-trailing corner and an `o` cut out of it.
-    static let monogram = SVGPathParser.path(
-        from: "M12 2A10 10 0 0 1 22 12V20A2 2 0 0 1 20 22H12A10 10 0 0 1 12 2ZM12 7.6A4.4 4.4 0 1 0 12 16.4A4.4 4.4 0 1 0 12 7.6Z"
-    )
 }
 
 /// Draws a 24 x 24 viewBox path centred in the largest square that fits the rect.
@@ -560,15 +556,31 @@ struct OmniaNetworkBadgeView: View {
 
 // MARK: - omnia Logo Icon
 
-/// The omnia monogram, crisp at 12-18pt (notch tab bar, closed-notch wings).
+/// The omnia logo, crisp at 12-18pt (notch tab bar, closed-notch wings).
 struct OmniaLogoIcon: View {
     var size: CGFloat = 14
     var color: Color = .white
 
     var body: some View {
-        OmniaVectorShape(vectorPath: OmniaNetworkLogos.monogram)
+        OmniaLogoShape()
             .fill(color, style: FillStyle(eoFill: true))
             .frame(width: size, height: size)
+    }
+}
+
+/// The official omnia "O" (from omnia-android's monochrome launcher icon):
+/// a ring with an oval hole tilted 20°. Hole is 1/3 x 2/3 of the outer radius.
+struct OmniaLogoShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let r = min(rect.width, rect.height) / 2
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        var path = Path()
+        path.addEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+        let hole = Path(ellipseIn: CGRect(x: -r / 3, y: -r * 2 / 3, width: r * 2 / 3, height: r * 4 / 3))
+        let tilt = CGAffineTransform(rotationAngle: 20 * .pi / 180)
+            .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+        path.addPath(hole, transform: tilt)
+        return path
     }
 }
 
