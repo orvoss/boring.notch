@@ -20,6 +20,8 @@ permissions:
 jobs:
   build:
     name: Build Boring Notch
+    # fork_build.yml already builds, tests and publishes every push to the fork's main; pull requests still need this.
+    if: github.event_name == 'pull_request' || github.repository == 'TheBoredTeam/boring.notch'
     strategy:
       matrix:
         platform:
